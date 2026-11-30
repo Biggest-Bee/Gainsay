@@ -1,6 +1,6 @@
 //! Fuzz: random generated graphs x a pool of valid queries -> no panics.
-use gainsay_exec::{exec_query, ExecConfig};
-use gainsay_gen::{infer_schema, random_graph, Schema};
+use gainsay_exec::{ExecConfig, exec_query};
+use gainsay_gen::{Schema, infer_schema, random_graph};
 use gainsay_parse::parse;
 
 fn main() {
@@ -42,13 +42,17 @@ fn main() {
         let qi = (rng() as usize) % asts.len();
         let q = &asts[qi];
         let src = queries[qi];
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            exec_query(q, &g, &cfg)
-        }));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| exec_query(q, &g, &cfg)));
         match r {
             Err(_) => {
-                println!("PANIC iter {i} query {src:?} graph {} nodes", g.node_count());
-                println!("{}", gainsay_graph::to_create_script(&g).unwrap_or_default());
+                println!(
+                    "PANIC iter {i} query {src:?} graph {} nodes",
+                    g.node_count()
+                );
+                println!(
+                    "{}",
+                    gainsay_graph::to_create_script(&g).unwrap_or_default()
+                );
                 std::process::exit(1);
             }
             Ok(Err(e)) => {
@@ -61,9 +65,11 @@ fn main() {
             Ok(Ok(_)) => {}
         }
         if i % 1000 == 0 {
-            let r1 = exec_query(q, &g, &cfg).map(|x| format!("{x:?}"))
+            let r1 = exec_query(q, &g, &cfg)
+                .map(|x| format!("{x:?}"))
                 .map_err(|e| e.to_string());
-            let r2 = exec_query(q, &g, &cfg).map(|x| format!("{x:?}"))
+            let r2 = exec_query(q, &g, &cfg)
+                .map(|x| format!("{x:?}"))
                 .map_err(|e| e.to_string());
             assert_eq!(r1, r2, "nondeterministic exec on iter {i}");
         }

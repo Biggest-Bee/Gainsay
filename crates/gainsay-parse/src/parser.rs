@@ -381,7 +381,9 @@ impl Parser {
     fn parse_range(&mut self) -> Result<(u64, Option<u64>), ParseError> {
         self.expect_tok(&Tok::Star)?;
         // forms: * | *n | *n..m | *n.. | *..m | *..
-        let mut min = 0u64;
+        // Per openCypher TCK, an omitted lower bound defaults to 1
+        // (`*..0` matches nothing, `*..1` matches only length-1 paths).
+        let mut min = 1u64;
         let mut saw_int = false;
         if let Tok::Int(n) = self.cur() {
             if *n < 0 {
@@ -399,13 +401,7 @@ impl Parser {
                 }
                 let max = *n as u64;
                 self.bump();
-                if max < min {
-                    return Err(ParseError::syntax(
-                        self.prev_span(),
-                        "range max >= min",
-                        format!("{max} < {min}"),
-                    ));
-                }
+                // max < min is legal: the range matches nothing (TCK).
                 return Ok((min, Some(max)));
             }
             // `*n..` or `*..` : unbounded
@@ -415,8 +411,8 @@ impl Parser {
             // `*n` means exactly n
             return Ok((min, Some(min)));
         }
-        // bare `*`
-        Ok((0, None))
+        // bare `*` == `*1..`
+        Ok((1, None))
     }
 
     /// Parse `{ key: expr, ... }` inside a pattern.
@@ -821,7 +817,11 @@ impl Parser {
                         return Err(ParseError::unsupported(span, "exists()"));
                     }
                     _ => {
-                        if RESERVED.contains(&l.as_str()) {
+                        let is_quantifier = matches!(
+                            l.to_ascii_lowercase().as_str(),
+                            "any" | "none" | "single" | "all"
+                        );
+                        if RESERVED.contains(&l.as_str()) && !is_quantifier {
                             return Err(ParseError::syntax(
                                 span,
                                 "expression",
@@ -831,7 +831,27 @@ impl Parser {
                         self.bump();
                         // function call?
                         if matches!(self.cur(), Tok::LParen) {
+                            if is_quantifier {
+                                return Err(ParseError::unsupported(span, "quantifier expression"));
+                            }
                             self.parse_call(s)?
+                        } else if is_quantifier {
+                            return Err(ParseError::syntax(
+                                span,
+                                "expression",
+                                format!("reserved word '{s}'"),
+                            ));
+                        } else if matches!(
+                            l.to_ascii_lowercase().as_str(),
+                            "date"
+                                | "time"
+                                | "datetime"
+                                | "localtime"
+                                | "localdatetime"
+                                | "duration"
+                        ) && matches!(self.cur(), Tok::Str(_))
+                        {
+                            return Err(ParseError::unsupported(span, "temporal literal"));
                         } else {
                             ExprKind::Var(s)
                         }
@@ -842,15 +862,30 @@ impl Parser {
                 self.bump();
                 ExprKind::Var(s)
             }
+            Tok::LBrace => {
+                return Err(ParseError::unsupported(span, "map literal"));
+            }
             Tok::LBracket => {
                 self.bump();
                 let mut items = Vec::new();
                 if !matches!(self.cur(), Tok::RBracket) {
                     loop {
+                        if matches!(self.cur(), Tok::Pipe) {
+                            return Err(ParseError::unsupported(
+                                self.cur_span(),
+                                "list comprehension",
+                            ));
+                        }
                         items.push(self.parse_expr(0)?);
                         match self.cur() {
                             Tok::Comma => {
                                 self.bump();
+                            }
+                            Tok::Pipe => {
+                                return Err(ParseError::unsupported(
+                                    self.cur_span(),
+                                    "list comprehension",
+                                ));
                             }
                             Tok::RBracket => break,
                             _ => return Err(self.expected("',' or ']'")),
@@ -899,13 +934,36 @@ impl Parser {
                 }
                 Tok::LBracket => {
                     self.bump();
+                    if matches!(self.cur(), Tok::DotDot) {
+                        return Err(ParseError::unsupported(self.cur_span(), "list slice"));
+                    }
                     let idx = self.parse_expr(0)?;
+                    if matches!(self.cur(), Tok::DotDot) {
+                        return Err(ParseError::unsupported(self.cur_span(), "list slice"));
+                    }
                     self.expect_tok(&Tok::RBracket)?;
                     let end = self.prev_span();
                     expr = Expr::new(
                         ExprKind::Index {
                             base: Box::new(expr.clone()),
                             idx: Box::new(idx),
+                        },
+                        Span::new(expr.span.lo, end.hi),
+                    );
+                }
+                Tok::Colon => {
+                    // label predicate: expr:Label[:Label2...]
+                    self.bump();
+                    let mut labels = vec![self.name()?];
+                    while matches!(self.cur(), Tok::Colon) {
+                        self.bump();
+                        labels.push(self.name()?);
+                    }
+                    let end = self.prev_span();
+                    expr = Expr::new(
+                        ExprKind::LabelTest {
+                            expr: Box::new(expr.clone()),
+                            labels,
                         },
                         Span::new(expr.span.lo, end.hi),
                     );

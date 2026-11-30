@@ -152,8 +152,66 @@ fn as_f64(v: &Value) -> Option<f64> {
     }
 }
 
-/// Ordering comparison. Same-category only; cross-type ordering is a type
-/// error (documented open question; TCK will confirm Neo4j behavior).
+/// Cypher total order per openCypher TCK:
+/// node < edge < list < path < string < bool < number (NaN greatest) < null.
+/// Lists compare element-wise; a proper prefix sorts first. Used by ORDER BY
+/// and min()/max() aggregates.
+pub fn cypher_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    fn rank(v: &Value) -> u8 {
+        match v {
+            Value::Node(_) => 0,
+            Value::Edge(_) => 1,
+            Value::List(_) => 2,
+            Value::Path(_) => 3,
+            Value::Str(_) => 4,
+            Value::Bool(_) => 5,
+            Value::Int(_) | Value::Float(_) => 6,
+            Value::Null => 7,
+        }
+    }
+    match rank(a).cmp(&rank(b)) {
+        Equal => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x.cmp(y),
+            (Value::Int(x), Value::Float(y)) | (Value::Float(y), Value::Int(x)) => {
+                cmp_num(*x as f64, *y)
+            }
+            (Value::Float(x), Value::Float(y)) => cmp_num(*x, *y),
+            (Value::Str(x), Value::Str(y)) => x.cmp(y),
+            (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+            (Value::List(x), Value::List(y)) => {
+                for (xi, yi) in x.iter().zip(y.iter()) {
+                    let o = cypher_cmp(xi, yi);
+                    if o != Equal {
+                        return o;
+                    }
+                }
+                x.len().cmp(&y.len())
+            }
+            (Value::Node(x), Value::Node(y)) => x.cmp(y),
+            (Value::Edge(x), Value::Edge(y)) => x.cmp(y),
+            (Value::Path(x), Value::Path(y)) => x.cmp(y),
+            _ => Equal,
+        },
+        o => o,
+    }
+}
+
+fn cmp_num(x: f64, y: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match x.partial_cmp(&y) {
+        Some(o) => o,
+        None => match (x.is_nan(), y.is_nan()) {
+            (true, true) => Equal,
+            (true, false) => Greater,
+            (false, true) => Less,
+            _ => Equal,
+        },
+    }
+}
+
+/// Ordering comparison for `<`, `>`, `<=`, `>=` predicates.
+/// Cross-type comparisons yield NULL (three-valued logic), per TCK.
 fn ord3(a: &Value, b: &Value) -> Result<Option<std::cmp::Ordering>, EvalError> {
     use Value::*;
     use std::cmp::Ordering::*;
@@ -162,18 +220,7 @@ fn ord3(a: &Value, b: &Value) -> Result<Option<std::cmp::Ordering>, EvalError> {
     }
     // numbers compare numerically across int/float
     if let (Some(x), Some(y)) = (as_f64(a), as_f64(b)) {
-        return Ok(match x.partial_cmp(&y) {
-            Some(o) => Some(o),
-            None => {
-                // NaN involved: define NaN > everything, NaN == NaN
-                match (x.is_nan(), y.is_nan()) {
-                    (true, true) => Some(Equal),
-                    (true, false) => Some(Greater),
-                    (false, true) => Some(Less),
-                    _ => Some(Equal),
-                }
-            }
-        });
+        return Ok(Some(cmp_num(x, y)));
     }
     let ord = match (a, b) {
         (Bool(x), Bool(y)) => x.cmp(y),
@@ -191,13 +238,8 @@ fn ord3(a: &Value, b: &Value) -> Result<Option<std::cmp::Ordering>, EvalError> {
         (Node(x), Node(y)) => x.cmp(y),
         (Edge(x), Edge(y)) => x.cmp(y),
         (Path(x), Path(y)) => x.cmp(y),
-        _ => {
-            return Err(EvalError::Type(format!(
-                "cannot compare {} with {}",
-                type_name(a),
-                type_name(b)
-            )));
-        }
+        // different types: NULL, not an error (TCK Comparison2)
+        _ => return Ok(None),
     };
     Ok(Some(ord))
 }
@@ -262,6 +304,7 @@ pub fn contains_aggregate(e: &Expr) -> bool {
         ExprKind::StrPred { expr, pattern, .. } => {
             contains_aggregate(expr) || contains_aggregate(pattern)
         }
+        ExprKind::LabelTest { expr, .. } => contains_aggregate(expr),
         ExprKind::Case {
             operand,
             whens,
@@ -302,10 +345,14 @@ pub fn eval(
             let b = eval(base, env, group, ctx)?;
             prop_access(&b, key, ctx.graph)
         }
+        ExprKind::LabelTest { expr, labels } => {
+            let v = eval(expr, env, group, ctx)?;
+            label_test(&v, labels, ctx.graph)
+        }
         ExprKind::Index { base, idx } => {
             let b = eval(base, env, group, ctx)?;
             let i = eval(idx, env, group, ctx)?;
-            index_access(&b, &i)
+            index_access(&b, &i, ctx.graph)
         }
         ExprKind::Unary { op, expr } => {
             let v = eval(expr, env, group, ctx)?;
@@ -398,8 +445,28 @@ fn prop_access(base: &Value, key: &str, graph: &Graph) -> Result<Value, EvalErro
     }
 }
 
-fn index_access(base: &Value, idx: &Value) -> Result<Value, EvalError> {
+/// `expr:Label` predicate. NULL -> NULL; node -> has ALL listed labels;
+/// anything else is a type error.
+fn label_test(v: &Value, labels: &[String], graph: &Graph) -> Result<Value, EvalError> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Node(id) => {
+            let node = graph.node(*id);
+            let ok = node.is_some_and(|n| labels.iter().all(|l| n.labels.contains(l)));
+            Ok(Value::Bool(ok))
+        }
+        other => Err(EvalError::Type(format!(
+            "label predicate requires a node, got {}",
+            type_name(other)
+        ))),
+    }
+}
+
+fn index_access(base: &Value, idx: &Value, graph: &Graph) -> Result<Value, EvalError> {
     match (base, idx) {
+        (Value::Node(_), Value::Str(k)) | (Value::Edge(_), Value::Str(k)) => {
+            prop_access(base, k, graph)
+        }
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (Value::List(xs), Value::Int(i)) => {
             if *i < 0 || *i as usize >= xs.len() {
@@ -490,6 +557,16 @@ fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, EvalError> {
             (Str(a), Str(b)) => return Ok(Str(format!("{a}{b}"))),
             (List(a), List(b)) => {
                 let mut out = a.clone();
+                out.extend(b.iter().cloned());
+                return Ok(List(out));
+            }
+            (List(a), other) => {
+                let mut out = a.clone();
+                out.push(other.clone());
+                return Ok(List(out));
+            }
+            (other, List(b)) => {
+                let mut out = vec![other.clone()];
                 out.extend(b.iter().cloned());
                 return Ok(List(out));
             }
@@ -931,14 +1008,13 @@ fn eval_aggregate(
                     Ok(Value::Float(fsum))
                 }
             } else {
-                // min/max use Cypher-aware ordering (numeric across int/float)
+                // min/max use the Cypher total order (works across types)
                 let mut best = vals[0].clone();
                 for v in &vals[1..] {
-                    let o = ord3(v, &best)?;
-                    let take = match o {
-                        Some(std::cmp::Ordering::Less) => name == "min",
-                        Some(std::cmp::Ordering::Greater) => name == "max",
-                        Some(std::cmp::Ordering::Equal) | None => false,
+                    let take = match cypher_cmp(v, &best) {
+                        std::cmp::Ordering::Less => name == "min",
+                        std::cmp::Ordering::Greater => name == "max",
+                        std::cmp::Ordering::Equal => false,
                     };
                     if take {
                         best = v.clone();

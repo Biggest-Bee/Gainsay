@@ -233,7 +233,13 @@ fn print_rel_pat(r: &RelPat, s: &mut String) {
 fn is_atomic(k: &ExprKind) -> bool {
     matches!(
         k,
-        ExprKind::Lit(_) | ExprKind::List(_) | ExprKind::Var(_) | ExprKind::Call { .. }
+        ExprKind::Lit(_)
+            | ExprKind::List(_)
+            | ExprKind::Var(_)
+            | ExprKind::Call { .. }
+            | ExprKind::LabelTest { .. }
+            | ExprKind::Prop { .. }
+            | ExprKind::Index { .. }
     )
 }
 
@@ -256,6 +262,7 @@ fn print_base(e: &Expr, s: &mut String) {
         | ExprKind::Var(_)
         | ExprKind::Prop { .. }
         | ExprKind::Index { .. }
+        | ExprKind::LabelTest { .. }
         | ExprKind::Call { .. }
         | ExprKind::List(_) => print_expr(e, s),
         _ => {
@@ -299,6 +306,13 @@ fn print_expr(e: &Expr, s: &mut String) {
             s.push('[');
             print_expr(idx, s);
             s.push(']');
+        }
+        ExprKind::LabelTest { expr, labels } => {
+            print_base(expr, s);
+            for l in labels {
+                s.push(':');
+                write_ident(s, l);
+            }
         }
         ExprKind::Unary { op, expr } => {
             match op {

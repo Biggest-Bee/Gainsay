@@ -41,6 +41,11 @@ pub enum ExprKind {
         base: Box<Expr>,
         idx: Box<Expr>,
     },
+    /// Node label predicate: `expr:Label` (openCypher label test expression).
+    LabelTest {
+        expr: Box<Expr>,
+        labels: Vec<String>,
+    },
     Unary {
         op: UnOp,
         expr: Box<Expr>,

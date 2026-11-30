@@ -32,6 +32,7 @@ struct PState {
 }
 
 pub fn execute(query: &Query, graph: &Graph, cfg: &ExecConfig) -> Result<ResultSet, ExecError> {
+    validate(query)?;
     let mut ctx = Ctx::new(graph, cfg);
     let mut table: Vec<Binding> = vec![Binding::new()];
 
@@ -61,6 +62,214 @@ pub fn execute(query: &Query, graph: &Graph, cfg: &ExecConfig) -> Result<ResultS
         }
     }
     Err(ExecError::NoProjection)
+}
+
+// ---------------------------------------------------------------------------
+// Static validation (compile-time checks per openCypher TCK)
+// ---------------------------------------------------------------------------
+
+fn verr(msg: impl Into<String>) -> ExecError {
+    ExecError::Eval(EvalError::Type(msg.into()))
+}
+
+/// All variable names referenced anywhere inside an expression.
+fn expr_vars(e: &Expr, out: &mut BTreeSet<String>) {
+    match &e.kind {
+        ExprKind::Lit(_) => {}
+        ExprKind::Var(v) => {
+            out.insert(v.clone());
+        }
+        ExprKind::List(xs) => xs.iter().for_each(|x| expr_vars(x, out)),
+        ExprKind::Prop { base, .. } | ExprKind::LabelTest { expr: base, .. } => {
+            expr_vars(base, out)
+        }
+        ExprKind::Index { base, idx } => {
+            expr_vars(base, out);
+            expr_vars(idx, out);
+        }
+        ExprKind::Unary { expr, .. } => expr_vars(expr, out),
+        ExprKind::Binary { left, right, .. } => {
+            expr_vars(left, out);
+            expr_vars(right, out);
+        }
+        ExprKind::IsNull { expr, .. } => expr_vars(expr, out),
+        ExprKind::In { expr, list, .. } => {
+            expr_vars(expr, out);
+            expr_vars(list, out);
+        }
+        ExprKind::StrPred { expr, pattern, .. } => {
+            expr_vars(expr, out);
+            expr_vars(pattern, out);
+        }
+        ExprKind::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            if let Some(o) = operand {
+                expr_vars(o, out);
+            }
+            for (w, t) in whens {
+                expr_vars(w, out);
+                expr_vars(t, out);
+            }
+            if let Some(el) = else_ {
+                expr_vars(el, out);
+            }
+        }
+        ExprKind::Call { args, .. } => args.iter().for_each(|a| expr_vars(a, out)),
+    }
+}
+
+fn check_vars(e: &Expr, scope: &BTreeSet<String>, what: &str) -> Result<(), ExecError> {
+    let mut vs = BTreeSet::new();
+    expr_vars(e, &mut vs);
+    for v in vs {
+        if !scope.contains(&v) {
+            return Err(verr(format!("undefined variable `{v}` in {what}")));
+        }
+    }
+    Ok(())
+}
+
+/// Names a projection item binds downstream (alias or bare variable).
+fn proj_bind_names(p: &Projection) -> Vec<Option<String>> {
+    p.items
+        .iter()
+        .zip(&p.aliases)
+        .map(|(e, a)| {
+            a.clone().or_else(|| match &e.kind {
+                ExprKind::Var(v) => Some(v.clone()),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+fn validate(query: &Query) -> Result<(), ExecError> {
+    let mut scope: BTreeSet<String> = BTreeSet::new();
+    for clause in &query.clauses {
+        match clause {
+            Clause::Match(m) => {
+                for pat in &m.patterns {
+                    // pass 1: bind all vars + check rel uniqueness
+                    if let Some(pv) = &pat.path_var {
+                        scope.insert(pv.clone());
+                    }
+                    let mut rel_vars = BTreeSet::new();
+                    for part in &pat.parts {
+                        match part {
+                            PatternPart::Node(n) => {
+                                if let Some(v) = &n.var {
+                                    scope.insert(v.clone());
+                                }
+                            }
+                            PatternPart::Rel(r) => {
+                                if let Some(v) = &r.var {
+                                    if !rel_vars.insert(v.clone()) {
+                                        return Err(verr(format!(
+                                            "relationship `{v}` bound twice in one pattern"
+                                        )));
+                                    }
+                                    scope.insert(v.clone());
+                                }
+                            }
+                        }
+                    }
+                    // pass 2: inline property exprs see the full pattern scope
+                    for part in &pat.parts {
+                        let props: &[(String, Expr)] = match part {
+                            PatternPart::Node(n) => &n.props,
+                            PatternPart::Rel(r) => &r.props,
+                        };
+                        for (_, e) in props {
+                            check_vars(e, &scope, "pattern property")?;
+                        }
+                    }
+                }
+                if let Some(w) = &m.where_ {
+                    if contains_aggregate(w) {
+                        return Err(verr("aggregation is not allowed in MATCH WHERE"));
+                    }
+                    check_vars(w, &scope, "MATCH WHERE")?;
+                }
+            }
+            Clause::Unwind(u) => {
+                check_vars(&u.expr, &scope, "UNWIND")?;
+                scope.insert(u.var.clone());
+            }
+            Clause::With(p) | Clause::Return(p) => {
+                let is_with = matches!(clause, Clause::With(_));
+                // duplicate output column names are an error
+                let cols: Vec<String> = p
+                    .items
+                    .iter()
+                    .zip(&p.aliases)
+                    .map(|(e, a)| a.clone().unwrap_or_else(|| expr_string(e)))
+                    .collect();
+                let mut seen = BTreeSet::new();
+                for c in &cols {
+                    if !seen.insert(c.clone()) {
+                        return Err(verr(format!("duplicate column name `{c}`")));
+                    }
+                }
+                // WITH requires aliases on non-variable expressions
+                if is_with {
+                    for (e, a) in p.items.iter().zip(&p.aliases) {
+                        if a.is_none() && !matches!(e.kind, ExprKind::Var(_)) {
+                            return Err(verr("WITH items must be variables or have an alias"));
+                        }
+                    }
+                }
+                // projection item vars must be in scope
+                for item in &p.items {
+                    check_vars(item, &scope, "projection")?;
+                }
+                // WITH WHERE sees only projected names
+                let names: BTreeSet<String> = proj_bind_names(p).into_iter().flatten().collect();
+                if let Some(w) = &p.where_ {
+                    if contains_aggregate(w) {
+                        return Err(verr("aggregation is not allowed in WITH WHERE"));
+                    }
+                    let mut vs = BTreeSet::new();
+                    expr_vars(w, &mut vs);
+                    for v in vs {
+                        if !names.contains(&v) {
+                            return Err(verr(format!("undefined variable `{v}` in WITH WHERE")));
+                        }
+                    }
+                }
+                // ORDER BY scope: projected names, vars inside projection
+                // items, and anything still bound from earlier clauses
+                // (e.g. a WITH variable not re-projected by RETURN).
+                let mut item_vars = BTreeSet::new();
+                for item in &p.items {
+                    expr_vars(item, &mut item_vars);
+                }
+                let ob_scope: BTreeSet<String> = names
+                    .iter()
+                    .cloned()
+                    .chain(item_vars.iter().cloned())
+                    .chain(scope.iter().cloned())
+                    .collect();
+                for o in &p.order_by {
+                    let mut vs = BTreeSet::new();
+                    expr_vars(&o.expr, &mut vs);
+                    for v in vs {
+                        if !ob_scope.contains(&v) {
+                            return Err(verr(format!("undefined variable `{v}` in ORDER BY")));
+                        }
+                    }
+                }
+                // skip/limit exprs: no vars allowed beyond scope (usually consts)
+                for e in [&p.skip, &p.limit].into_iter().flatten() {
+                    check_vars(e, &scope, "SKIP/LIMIT")?;
+                }
+                scope = names;
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -555,15 +764,6 @@ fn run_projection(
         })
         .collect();
 
-    // alias name -> item index, so `ORDER BY alias` resolves to the projected
-    // value (valid Cypher: RETURN expr AS x ORDER BY x).
-    let alias_idx: BTreeMap<String, usize> = p
-        .aliases
-        .iter()
-        .enumerate()
-        .filter_map(|(i, a)| a.as_ref().map(|n| (n.clone(), i)))
-        .collect();
-
     // (out_binding, row_values, order_keys)
     let mut triples: Vec<(Binding, Vec<Value>, Vec<(Value, bool)>)> = Vec::new();
 
@@ -579,22 +779,37 @@ fn run_projection(
                     ob.insert(n.clone(), v);
                 }
             }
+            // ORDER BY scope: input bindings overlaid with projected values
+            // (aliases shadow same-named input variables).
+            let oenv = overlay_row(b, &bind_names, &row);
             let mut keys = Vec::with_capacity(p.order_by.len());
             for o in &p.order_by {
-                let v = order_key(&o.expr, b, None, &row, &alias_idx, ctx)?;
+                let v = eval(&o.expr, &oenv, None, ctx)?;
                 keys.push((v, o.desc));
             }
             triples.push((ob, row, keys));
         }
     } else {
-        // Grouping keys: maximal non-aggregate subexpressions of items and
-        // ORDER BY exprs, evaluated per row.
+        // Grouping keys: maximal non-aggregate subexpressions of projection
+        // items. ORDER BY exprs are evaluated post-projection (aliases in
+        // scope) and never contribute grouping keys.
         let key_exprs = collect_key_exprs(p);
         let mut group_lists: Vec<Vec<usize>> = Vec::new();
         if key_exprs.is_empty() {
             // Pure aggregation (e.g. RETURN count(*)): one implicit group,
             // which exists even over an empty table.
             group_lists.push((0..table.len()).collect());
+        } else if table.is_empty() {
+            // Empty input: groups exist only if every key expression is
+            // evaluable without row bindings (i.e. constant). Otherwise there
+            // are no groups at all.
+            let dummy = Binding::new();
+            if key_exprs
+                .iter()
+                .all(|ke| eval(ke, &dummy, None, ctx).is_ok())
+            {
+                group_lists.push(Vec::new());
+            }
         } else {
             let mut groups: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
             for (ri, b) in table.iter().enumerate() {
@@ -620,9 +835,11 @@ fn run_projection(
                     ob.insert(n.clone(), v);
                 }
             }
+            let oenv = overlay_row(&rep, &bind_names, &row);
             let mut keys = Vec::with_capacity(p.order_by.len());
             for o in &p.order_by {
-                let v = order_key(&o.expr, &rep, Some(&gctx), &row, &alias_idx, ctx)?;
+                // Aggregates in ORDER BY evaluate over the same group.
+                let v = eval(&o.expr, &oenv, Some(&gctx), ctx)?;
                 keys.push((v, o.desc));
             }
             triples.push((ob, row, keys));
@@ -652,11 +869,23 @@ fn run_projection(
         triples.sort_by(|a, b| cmp_order_keys(&a.2, &b.2));
     }
     let skip = match &p.skip {
-        Some(e) => Some(eval_int(e, ctx)?),
+        Some(e) => {
+            let v = eval_int(e, ctx)?;
+            if v < 0 {
+                return Err(EvalError::Type("SKIP must be non-negative".into()).into());
+            }
+            Some(v)
+        }
         None => None,
     };
     let limit = match &p.limit {
-        Some(e) => Some(eval_int(e, ctx)?),
+        Some(e) => {
+            let v = eval_int(e, ctx)?;
+            if v < 0 {
+                return Err(EvalError::Type("LIMIT must be non-negative".into()).into());
+            }
+            Some(v)
+        }
         None => None,
     };
     let mut iter = triples.into_iter();
@@ -680,9 +909,6 @@ fn collect_key_exprs(p: &Projection) -> Vec<Expr> {
     let mut out = Vec::new();
     for item in &p.items {
         collect_non_agg(item, &mut out);
-    }
-    for o in &p.order_by {
-        collect_non_agg(&o.expr, &mut out);
     }
     out
 }
@@ -709,6 +935,7 @@ fn collect_non_agg(e: &Expr, out: &mut Vec<Expr>) {
             }
         }
         ExprKind::Prop { base, .. } => collect_non_agg(base, out),
+        ExprKind::LabelTest { expr, .. } => collect_non_agg(expr, out),
         ExprKind::Index { base, idx } => {
             collect_non_agg(base, out);
             collect_non_agg(idx, out);
@@ -747,22 +974,15 @@ fn collect_non_agg(e: &Expr, out: &mut Vec<Expr>) {
     }
 }
 
-/// Evaluate an ORDER BY key: a bare variable matching a projection alias
-/// resolves to the projected value; anything else evaluates normally.
-fn order_key(
-    e: &Expr,
-    env: &Binding,
-    group: Option<&GroupCtx<'_>>,
-    row: &[Value],
-    alias_idx: &BTreeMap<String, usize>,
-    ctx: &mut Ctx<'_>,
-) -> Result<Value, ExecError> {
-    if let ExprKind::Var(v) = &e.kind
-        && let Some(&i) = alias_idx.get(v)
-    {
-        return Ok(row.get(i).cloned().unwrap_or(Value::Null));
+/// Overlay projected names onto a base binding (ORDER BY scope).
+fn overlay_row(base: &Binding, bind_names: &[Option<String>], row: &[Value]) -> Binding {
+    let mut env = base.clone();
+    for (n, v) in bind_names.iter().zip(row.iter()) {
+        if let Some(name) = n {
+            env.insert(name.clone(), v.clone());
+        }
     }
-    Ok(eval(e, env, group, ctx)?)
+    env
 }
 
 fn canonical_row_key(row: &[Value]) -> Vec<Value> {
@@ -797,38 +1017,5 @@ fn cmp_order_keys(a: &[(Value, bool)], b: &[(Value, bool)]) -> std::cmp::Orderin
 }
 
 fn cmp_order_value(a: &Value, b: &Value) -> std::cmp::Ordering {
-    use std::cmp::Ordering::*;
-    match (a.is_null(), b.is_null()) {
-        (true, true) => return Equal,
-        (true, false) => return Greater, // null sorts last ascending
-        (false, true) => return Less,
-        (false, false) => {}
-    }
-    // numbers across int/float
-    let an = match a {
-        Value::Int(i) => Some(*i as f64),
-        Value::Float(f) => Some(*f),
-        _ => None,
-    };
-    let bn = match b {
-        Value::Int(i) => Some(*i as f64),
-        Value::Float(f) => Some(*f),
-        _ => None,
-    };
-    if let (Some(x), Some(y)) = (an, bn) {
-        return match x.partial_cmp(&y) {
-            Some(o) => o,
-            None => {
-                // NaN: greater than all, equal to NaN
-                match (x.is_nan(), y.is_nan()) {
-                    (true, true) => Equal,
-                    (true, false) => Greater,
-                    (false, true) => Less,
-                    _ => Equal,
-                }
-            }
-        };
-    }
-    // cross-type: fall back to canonical order for a total deterministic order
-    a.cmp(b)
+    eval::cypher_cmp(a, b)
 }

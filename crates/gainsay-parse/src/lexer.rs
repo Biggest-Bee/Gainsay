@@ -191,6 +191,9 @@ impl<'a> Lexer<'a> {
                 if self.peek(1) == Some(b'.') {
                     self.pos += 2;
                     Tok::DotDot
+                } else if matches!(self.peek(1), Some(b'0'..=b'9')) {
+                    // leading-dot float: .5
+                    return self.lex_number(start);
                 } else {
                     self.pos += 1;
                     Tok::Dot
@@ -306,6 +309,35 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_number(&mut self, start: usize) -> Result<Token, ParseError> {
+        // radix literals: 0x.., 0o.., 0b.. (openCypher integer forms)
+        if self.src[self.pos] == b'0'
+            && matches!(
+                self.src.get(self.pos + 1),
+                Some(b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+            )
+        {
+            let radix = match self.src[self.pos + 1] {
+                b'x' | b'X' => 16,
+                b'o' | b'O' => 8,
+                _ => 2,
+            };
+            let mut i = self.pos + 2;
+            while i < self.src.len() && (self.src[i] as char).is_digit(radix) {
+                i += 1;
+            }
+            if i == self.pos + 2 {
+                return Err(self.err(start, "radix literal with no digits"));
+            }
+            let s = std::str::from_utf8(&self.src[self.pos + 2..i])
+                .map_err(|_| self.err(start, "bad utf8 in number"))?;
+            let v = i64::from_str_radix(s, radix)
+                .map_err(|_| self.err(start, "bad radix integer (overflow?)"))?;
+            self.pos = i;
+            return Ok(Token {
+                tok: Tok::Int(v),
+                span: Span::new(start, i),
+            });
+        }
         let mut i = self.pos;
         let mut is_float = false;
         while i < self.src.len() {
@@ -332,9 +364,11 @@ impl<'a> Lexer<'a> {
             .map_err(|_| self.err(start, "bad utf8 in number"))?;
         self.pos = i;
         let tok = if is_float {
-            s.parse::<f64>()
-                .map(Tok::Float)
-                .map_err(|_| self.err(start, "bad float"))?
+            let f = s.parse::<f64>().map_err(|_| self.err(start, "bad float"))?;
+            if f.is_infinite() {
+                return Err(self.err(start, "float literal out of range"));
+            }
+            Tok::Float(f)
         } else {
             s.parse::<i64>()
                 .map(Tok::Int)
