@@ -158,10 +158,7 @@ fn unsupported_features() {
         "MATCH (n) RETURN n.a ^ 2",
     ] {
         let e = parse(q).unwrap_err();
-        assert!(
-            e.is_unsupported(),
-            "{q} should be Unsupported, got {e}"
-        );
+        assert!(e.is_unsupported(), "{q} should be Unsupported, got {e}");
     }
 }
 

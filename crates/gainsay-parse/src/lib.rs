@@ -9,7 +9,7 @@ mod printer;
 
 pub use ast::*;
 pub use error::ParseError;
-pub use printer::print_query;
+pub use printer::{expr_string, print_query};
 
 /// Parse a complete Cypher query in the supported subset.
 pub fn parse(src: &str) -> Result<Query, ParseError> {

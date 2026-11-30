@@ -266,6 +266,13 @@ fn print_base(e: &Expr, s: &mut String) {
     }
 }
 
+/// Render a single expression as canonical Cypher text.
+pub fn expr_string(e: &Expr) -> String {
+    let mut s = String::new();
+    print_expr(e, &mut s);
+    s
+}
+
 fn print_expr(e: &Expr, s: &mut String) {
     match &e.kind {
         ExprKind::Lit(v) => {
