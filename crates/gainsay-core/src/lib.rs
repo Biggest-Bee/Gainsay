@@ -428,6 +428,7 @@ fn finish_diff(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_error_diff(
     g: Graph,
     seed: u64,
@@ -622,10 +623,12 @@ fn value_json(v: &gainsay_graph::Value) -> serde_json::Value {
 pub fn schema_from_json(src: &str) -> Result<gainsay_gen::Schema, String> {
     let v: serde_json::Value =
         serde_json::from_str(src).map_err(|e| format!("bad schema json: {e}"))?;
-    let mut s = gainsay_gen::Schema::default();
-    s.decoy_label = "__GainsayDecoyLabel".into();
-    s.decoy_rel = "__GAINSAY_DECOY".into();
-    s.decoy_prop = "__gainsay_decoy".into();
+    let mut s = gainsay_gen::Schema {
+        decoy_label: "__GainsayDecoyLabel".into(),
+        decoy_rel: "__GAINSAY_DECOY".into(),
+        decoy_prop: "__gainsay_decoy".into(),
+        ..Default::default()
+    };
     if let Some(arr) = v.get("labels").and_then(|x| x.as_array()) {
         for l in arr.iter().filter_map(|x| x.as_str()) {
             s.labels.insert(l.to_string());

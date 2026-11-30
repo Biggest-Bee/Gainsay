@@ -87,7 +87,11 @@ fn parse_feature(path: &Path, src: &str) -> Vec<Scenario> {
             }
             cur = Some(Scenario {
                 file: path.display().to_string(),
-                name: t.strip_prefix("Scenario Outline:").unwrap().trim().to_string(),
+                name: t
+                    .strip_prefix("Scenario Outline:")
+                    .unwrap()
+                    .trim()
+                    .to_string(),
                 steps: Vec::new(),
                 outline: true,
             });

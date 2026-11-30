@@ -4,7 +4,6 @@
 use gainsay_core::{self, CheckConfig, Verdict};
 use gainsay_diff::DiffConfig;
 use gainsay_exec::{ExecConfig, exec_query};
-use gainsay_gen;
 use gainsay_graph::{Graph, Value, parse_create_script, to_create_script};
 use gainsay_parse::parse;
 use std::collections::BTreeMap;
@@ -19,7 +18,7 @@ fn main() -> ExitCode {
     }
     let cmd = args[0].as_str();
     let rest = &args[1..];
-    let r = match cmd {
+    match cmd {
         "check" => cmd_check(rest),
         "run" => cmd_run(rest),
         "gen" => cmd_gen(rest),
@@ -37,8 +36,7 @@ fn main() -> ExitCode {
             usage();
             ExitCode::from(2)
         }
-    };
-    r
+    }
 }
 
 fn usage() {
