@@ -4,6 +4,7 @@ description = "Search loop, config and public API for Gainsay"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 gainsay-graph.workspace = true

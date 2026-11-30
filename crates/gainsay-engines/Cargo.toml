@@ -4,6 +4,7 @@ description = "Optional adapters to real graph engines (Neo4j/Memgraph over Bolt
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish = false
 
 [features]

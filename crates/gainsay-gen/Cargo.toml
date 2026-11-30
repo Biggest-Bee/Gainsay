@@ -4,6 +4,7 @@ description = "Schema inference and random/exhaustive graph generation for Gains
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 gainsay-graph.workspace = true
