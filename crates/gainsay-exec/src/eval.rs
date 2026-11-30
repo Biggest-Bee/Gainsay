@@ -116,7 +116,7 @@ pub fn eq3(a: &Value, b: &Value) -> Result<Option<bool>, EvalError> {
     Ok(Some(match (a, b) {
         (Int(x), Int(y)) => x == y,
         (Int(x), Float(y)) | (Float(y), Int(x)) => (*x as f64) == *y,
-        (Float(x), Float(y)) => x == y || (x.is_nan() && y.is_nan()),
+        (Float(x), Float(y)) => x == y,
         (Bool(x), Bool(y)) => x == y,
         (Str(x), Str(y)) => x == y,
         (List(x), List(y)) => {
@@ -315,6 +315,35 @@ pub fn contains_aggregate(e: &Expr) -> bool {
                     .any(|(w, t)| contains_aggregate(w) || contains_aggregate(t))
                 || else_.as_deref().map(contains_aggregate).unwrap_or(false)
         }
+        ExprKind::ListComp {
+            list, filter, body, ..
+        } => {
+            contains_aggregate(list)
+                || filter.as_deref().map(contains_aggregate).unwrap_or(false)
+                || body.as_deref().map(contains_aggregate).unwrap_or(false)
+        }
+        ExprKind::PatternComp { pattern, body } => {
+            let pat_has = pattern.parts.iter().any(|p| match p {
+                gainsay_parse::PatternPart::Node(n) => {
+                    n.props.iter().any(|(_, e)| contains_aggregate(e))
+                }
+                gainsay_parse::PatternPart::Rel(r) => {
+                    r.props.iter().any(|(_, e)| contains_aggregate(e))
+                }
+            });
+            pat_has || contains_aggregate(body)
+        }
+        ExprKind::Quantifier { list, filter, .. } => {
+            contains_aggregate(list) || filter.as_deref().map(contains_aggregate).unwrap_or(false)
+        }
+        ExprKind::PatternPred { pattern } => pattern.parts.iter().any(|p| match p {
+            gainsay_parse::PatternPart::Node(n) => {
+                n.props.iter().any(|(_, e)| contains_aggregate(e))
+            }
+            gainsay_parse::PatternPart::Rel(r) => {
+                r.props.iter().any(|(_, e)| contains_aggregate(e))
+            }
+        }),
         _ => false,
     }
 }
@@ -423,6 +452,155 @@ pub fn eval(
             args,
             star,
         } => eval_call(name, *distinct, args, *star, env, group, ctx),
+        ExprKind::ListComp {
+            var,
+            list,
+            filter,
+            body,
+        } => {
+            let lv = eval(list, env, group, ctx)?;
+            let items = match lv {
+                Value::List(xs) => xs,
+                Value::Null => return Ok(Value::List(Vec::new())),
+                other => {
+                    return Err(EvalError::Type(format!(
+                        "list comprehension expects a list, got {}",
+                        type_name(&other)
+                    )));
+                }
+            };
+            let mut out = Vec::new();
+            for item in items {
+                ctx.tick()?;
+                let mut b = env.clone();
+                b.insert(var.clone(), item);
+                if let Some(f) = filter {
+                    // inner scope: no aggregation inside a comprehension
+                    let v = eval(f, &b, None, ctx)?;
+                    if !truthy(&v)? {
+                        continue;
+                    }
+                }
+                match body {
+                    Some(be) => out.push(eval(be, &b, None, ctx)?),
+                    None => out.push(b.get(var).cloned().unwrap_or(Value::Null)),
+                }
+            }
+            Ok(Value::List(out))
+        }
+        ExprKind::PatternComp { pattern, body } => {
+            let mut matches = Vec::new();
+            crate::exec::match_pattern(pattern, env.clone(), BTreeSet::new(), ctx, &mut matches)
+                .map_err(|e| match e {
+                    crate::ExecError::Eval(ev) => ev,
+                    other => EvalError::Other(other.to_string()),
+                })?;
+            let mut out = Vec::with_capacity(matches.len());
+            for (b, _used) in matches {
+                out.push(eval(body, &b, None, ctx)?);
+            }
+            Ok(Value::List(out))
+        }
+        ExprKind::Quantifier {
+            op,
+            var,
+            list,
+            filter,
+        } => {
+            let lv = eval(list, env, group, ctx)?;
+            let items = match lv {
+                Value::List(xs) => xs,
+                Value::Null => return Ok(Value::Null),
+                other => {
+                    return Err(EvalError::Type(format!(
+                        "quantifier expects a list, got {}",
+                        type_name(&other)
+                    )));
+                }
+            };
+            // Kleene-style aggregation over per-element predicate results.
+            let mut true_count = 0u64;
+            let mut saw_false = false;
+            let mut saw_null = false;
+            for item in items {
+                ctx.tick()?;
+                let mut b = env.clone();
+                b.insert(var.clone(), item);
+                let v = match filter {
+                    Some(f) => eval(f, &b, None, ctx)?,
+                    // no WHERE: the element itself is the predicate
+                    None => b.get(var).cloned().unwrap_or(Value::Null),
+                };
+                match v {
+                    Value::Bool(true) => true_count += 1,
+                    Value::Bool(false) => saw_false = true,
+                    Value::Null => saw_null = true,
+                    other => {
+                        return Err(EvalError::Type(format!(
+                            "quantifier predicate expects a boolean, got {}",
+                            type_name(&other)
+                        )));
+                    }
+                }
+            }
+            let res = match op {
+                // ALL: false if any false; else null if any null; else true
+                QuantOp::All => {
+                    if saw_false {
+                        Some(false)
+                    } else if saw_null {
+                        None
+                    } else {
+                        Some(true)
+                    }
+                }
+                // ANY: true if any true; else null if any null; else false
+                QuantOp::Any => {
+                    if true_count > 0 {
+                        Some(true)
+                    } else if saw_null {
+                        None
+                    } else {
+                        Some(false)
+                    }
+                }
+                // NONE: true if all false; null if any null and none true
+                QuantOp::None => {
+                    if true_count > 0 {
+                        Some(false)
+                    } else if saw_null {
+                        None
+                    } else {
+                        Some(true)
+                    }
+                }
+                // SINGLE: exactly one true
+                QuantOp::Single => {
+                    if true_count > 1 {
+                        Some(false)
+                    } else if true_count == 1 {
+                        if saw_null { None } else { Some(true) }
+                    } else if saw_null {
+                        None
+                    } else {
+                        Some(false)
+                    }
+                }
+            };
+            Ok(match res {
+                Some(b) => Value::Bool(b),
+                None => Value::Null,
+            })
+        }
+        ExprKind::PatternPred { pattern } => {
+            let mut matches = Vec::new();
+            crate::exec::match_pattern(pattern, env.clone(), BTreeSet::new(), ctx, &mut matches)
+                .map_err(|e| match e {
+                    crate::ExecError::Eval(ev) => ev,
+                    other => EvalError::Other(other.to_string()),
+                })?;
+            Ok(Value::Bool(!matches.is_empty()))
+        }
     }
 }
 
@@ -474,15 +652,6 @@ fn index_access(base: &Value, idx: &Value, graph: &Graph) -> Result<Value, EvalE
                 Ok(xs[*i as usize].clone())
             }
         }
-        (Value::Str(s), Value::Int(i)) => {
-            if *i < 0 {
-                return Ok(Value::Null);
-            }
-            Ok(s.chars()
-                .nth(*i as usize)
-                .map(|c| Value::Str(c.to_string()))
-                .unwrap_or(Value::Null))
-        }
         _ => Err(EvalError::Type(format!(
             "cannot index {} with {}",
             type_name(base),
@@ -531,6 +700,13 @@ fn binary(op: BinOp, l: &Value, r: &Value) -> Result<Value, EvalError> {
             })
         }
         Lt | Le | Gt | Ge => {
+            // IEEE: ordered comparisons against NaN are always false
+            // (but cross-type still yields NULL via ord3 below).
+            if let (Some(x), Some(y)) = (as_f64(l), as_f64(r))
+                && (x.is_nan() || y.is_nan())
+            {
+                return Ok(Value::Bool(false));
+            }
             let o = ord3(l, r)?;
             Ok(match (op, o) {
                 (Lt, Some(c)) => Value::Bool(c == std::cmp::Ordering::Less),
@@ -591,18 +767,8 @@ fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, EvalError> {
         Add => a + b,
         Sub => a - b,
         Mul => a * b,
-        Div => {
-            if b == 0.0 {
-                return Err(EvalError::DivByZero);
-            }
-            a / b
-        }
-        Mod => {
-            if b == 0.0 {
-                return Err(EvalError::DivByZero);
-            }
-            a % b
-        }
+        Div => a / b, // IEEE: x/0 -> inf, 0/0 -> NaN
+        Mod => a % b,
         _ => unreachable!(),
     };
     Ok(Float(v))

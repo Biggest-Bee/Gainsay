@@ -140,6 +140,28 @@ impl Parser {
     }
 
     /// Consume an identifier (plain or backtick), rejecting reserved words.
+    /// True if a `|` appears at bracket-depth 1 before the matching `]`.
+    /// Used to detect pattern comprehensions `[(n)-->(m) | e]`.
+    fn bracket_has_pipe(&self) -> bool {
+        let mut depth = 1usize;
+        let mut i = self.pos;
+        while i < self.toks.len() {
+            match self.toks[i].tok {
+                Tok::LBracket => depth += 1,
+                Tok::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                Tok::Pipe if depth == 1 => return true,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn ident(&mut self) -> Result<String, ParseError> {
         let span = self.cur_span();
         let name = match self.bump() {
@@ -276,10 +298,20 @@ impl Parser {
                 };
                 parts.push(PatternPart::Rel(RelPat { dir, ..rel }));
             } else {
-                // untyped relationship: -->, --, <--
+                // untyped relationship: -->, --, <--, <-->
                 let dir = if lead_in {
-                    self.expect_tok(&Tok::Dash)?;
-                    Dir::In
+                    match self.cur() {
+                        Tok::Dash => {
+                            self.bump();
+                            Dir::In
+                        }
+                        // `<-->`: LeftArrow + Arrow = bidirectional
+                        Tok::Arrow => {
+                            self.bump();
+                            Dir::Both
+                        }
+                        _ => return Err(self.expected("'-' or '->'")),
+                    }
                 } else {
                     match self.cur() {
                         Tok::Arrow => {
@@ -352,6 +384,10 @@ impl Parser {
             types.push(self.name()?);
             while matches!(self.cur(), Tok::Pipe) {
                 self.bump();
+                // `:A|:B` and `:A|B` forms both allowed
+                if matches!(self.cur(), Tok::Colon) {
+                    self.bump();
+                }
                 types.push(self.name()?);
             }
         }
@@ -493,10 +529,10 @@ impl Parser {
             self.expect_kw("BY")?;
             loop {
                 let e = self.parse_expr(0)?;
-                let desc = if self.eat_kw("DESC") {
+                let desc = if self.eat_kw("DESC") || self.eat_kw("DESCENDING") {
                     true
                 } else {
-                    self.eat_kw("ASC");
+                    let _ = self.eat_kw("ASC") || self.eat_kw("ASCENDING");
                     false
                 };
                 order_by.push(OrderItem { expr: e, desc });
@@ -876,9 +912,10 @@ impl Parser {
                         // function call?
                         if matches!(self.cur(), Tok::LParen) {
                             if is_quantifier {
-                                return Err(ParseError::unsupported(span, "quantifier expression"));
+                                self.parse_quantifier(span, &l)?
+                            } else {
+                                self.parse_call(s)?
                             }
-                            self.parse_call(s)?
                         } else if is_quantifier {
                             return Err(ParseError::syntax(
                                 span,
@@ -911,63 +948,64 @@ impl Parser {
             }
             Tok::LBracket => {
                 self.bump();
-                // pattern/list comprehensions contain `|` or `x IN ... [WHERE]`
-                // before the closing `]`; detect and mark Unsupported.
+                // list comprehension: `[x IN list (WHERE pred)? (| body)?]`
+                if matches!(self.cur(), Tok::Ident(_) | Tok::BIdent(_))
+                    && matches!(
+                        self.toks.get(self.pos + 1).map(|t| &t.tok),
+                        Some(Tok::Ident(s)) if s.eq_ignore_ascii_case("in")
+                    )
                 {
-                    let mut depth = 1usize;
-                    let mut i = self.pos;
-                    while i < self.toks.len() {
-                        match self.toks[i].tok {
-                            Tok::LBracket => depth += 1,
-                            Tok::RBracket => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            Tok::LParen | Tok::LBrace => {}
-                            Tok::Pipe if depth == 1 => {
-                                return Err(ParseError::unsupported(
-                                    self.toks[i].span,
-                                    "list/pattern comprehension",
-                                ));
-                            }
-                            _ => {}
-                        }
-                        i += 1;
+                    let var = self.ident()?;
+                    self.bump(); // IN
+                    let list = self.parse_expr(0)?;
+                    let filter = if self.at_kw("WHERE") {
+                        self.bump();
+                        Some(Box::new(self.parse_expr(0)?))
+                    } else {
+                        None
+                    };
+                    let body = if matches!(self.cur(), Tok::Pipe) {
+                        self.bump();
+                        Some(Box::new(self.parse_expr(0)?))
+                    } else {
+                        None
+                    };
+                    self.expect_tok(&Tok::RBracket)?;
+                    return Ok(Expr::new(
+                        ExprKind::ListComp {
+                            var,
+                            list: Box::new(list),
+                            filter,
+                            body,
+                        },
+                        Span::new(span.lo, self.prev_span().hi),
+                    ));
+                }
+                // pattern comprehension: `[(n)-->(m) | e]` / `[p = ... | e]`
+                // recognized by a top-level `|` before the closing `]`.
+                if self.bracket_has_pipe() {
+                    let pattern = self.parse_pattern()?;
+                    if !matches!(self.cur(), Tok::Pipe) {
+                        return Err(self.expected("'|'"));
                     }
+                    self.bump();
+                    let body = self.parse_expr(0)?;
+                    self.expect_tok(&Tok::RBracket)?;
+                    return Ok(Expr::new(
+                        ExprKind::PatternComp {
+                            pattern: Box::new(pattern),
+                            body: Box::new(body),
+                        },
+                        Span::new(span.lo, self.prev_span().hi),
+                    ));
                 }
                 let mut items = Vec::new();
                 if !matches!(self.cur(), Tok::RBracket) {
                     loop {
-                        // `[x IN list WHERE ...]` comprehension form
-                        if matches!(self.cur(), Tok::Ident(_))
-                            && matches!(
-                                self.toks.get(self.pos + 1).map(|t| &t.tok),
-                                Some(Tok::Ident(s)) if s.eq_ignore_ascii_case("in")
-                            )
-                        {
-                            return Err(ParseError::unsupported(
-                                self.cur_span(),
-                                "list comprehension",
-                            ));
-                        }
-                        if matches!(self.cur(), Tok::Pipe) {
-                            return Err(ParseError::unsupported(
-                                self.cur_span(),
-                                "list comprehension",
-                            ));
-                        }
                         items.push(self.parse_expr(0)?);
                         match self.cur() {
                             Tok::Comma => {
                                 self.bump();
-                            }
-                            Tok::Pipe => {
-                                return Err(ParseError::unsupported(
-                                    self.cur_span(),
-                                    "list comprehension",
-                                ));
                             }
                             Tok::RBracket => break,
                             _ => return Err(self.expected("',' or ']'")),
@@ -978,11 +1016,26 @@ impl Parser {
                 ExprKind::List(items)
             }
             Tok::LParen => {
-                self.bump();
-                let e = self.parse_expr(0)?;
-                self.expect_tok(&Tok::RParen)?;
-                paren_span = Some(Span::new(span.lo, self.prev_span().hi));
-                e.kind // fall through to postfix (.prop, [index])
+                // Pattern predicate `(n)-[]->()` used as a boolean expression.
+                // Speculatively parse a pattern; only accept when it has at
+                // least one relationship (a lone `(n)` is a parenthesized
+                // expression, not a predicate).
+                let save = self.pos;
+                match self.parse_pattern() {
+                    Ok(pat) if pat.parts.len() >= 3 && pat.path_var.is_none() => {
+                        ExprKind::PatternPred {
+                            pattern: Box::new(pat),
+                        }
+                    }
+                    _ => {
+                        self.pos = save;
+                        self.bump();
+                        let e = self.parse_expr(0)?;
+                        self.expect_tok(&Tok::RParen)?;
+                        paren_span = Some(Span::new(span.lo, self.prev_span().hi));
+                        e.kind // fall through to postfix (.prop, [index])
+                    }
+                }
             }
             Tok::Dash => {
                 self.bump();
@@ -1140,6 +1193,36 @@ impl Parser {
             distinct,
             args,
             star,
+        })
+    }
+
+    /// `ALL(x IN list WHERE pred)` and friends. `name` already consumed;
+    /// cur is `(`.
+    fn parse_quantifier(&mut self, span: Span, name: &str) -> Result<ExprKind, ParseError> {
+        let op = match name.to_ascii_lowercase().as_str() {
+            "all" => QuantOp::All,
+            "any" => QuantOp::Any,
+            "none" => QuantOp::None,
+            "single" => QuantOp::Single,
+            _ => unreachable!(),
+        };
+        self.bump(); // (
+        let var = self.ident()?;
+        self.expect_kw("IN")?;
+        let list = self.parse_expr(0)?;
+        let filter = if self.at_kw("WHERE") {
+            self.bump();
+            Some(Box::new(self.parse_expr(0)?))
+        } else {
+            None
+        };
+        self.expect_tok(&Tok::RParen)?;
+        let _ = span;
+        Ok(ExprKind::Quantifier {
+            op,
+            var,
+            list: Box::new(list),
+            filter,
         })
     }
 

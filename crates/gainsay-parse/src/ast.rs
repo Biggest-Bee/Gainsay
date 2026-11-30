@@ -82,6 +82,38 @@ pub enum ExprKind {
         /// true for `count(*)`
         star: bool,
     },
+    /// `[x IN list (WHERE pred)? (| body)?]`
+    ListComp {
+        var: String,
+        list: Box<Expr>,
+        filter: Option<Box<Expr>>,
+        body: Option<Box<Expr>>,
+    },
+    /// `[(n)-->(m) | expr]` / `[p = (n)-->() | p]`
+    PatternComp {
+        pattern: Box<Pattern>,
+        body: Box<Expr>,
+    },
+    /// `ALL/ANY/NONE/SINGLE(x IN list (WHERE pred)?)`
+    Quantifier {
+        op: QuantOp,
+        var: String,
+        list: Box<Expr>,
+        filter: Option<Box<Expr>>,
+    },
+    /// Existential pattern predicate: `(n)-[]->()` used as a boolean expr.
+    /// Inner pattern vars are local; bound outer vars correlate.
+    PatternPred {
+        pattern: Box<Pattern>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantOp {
+    All,
+    Any,
+    None,
+    Single,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

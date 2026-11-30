@@ -74,32 +74,140 @@ fn verr(msg: impl Into<String>) -> ExecError {
 
 /// All variable names referenced anywhere inside an expression.
 fn expr_vars(e: &Expr, out: &mut BTreeSet<String>) {
+    let mut bound = BTreeSet::new();
+    expr_free_vars(e, &mut bound, out);
+}
+
+/// Free variables of `e`: names not bound by an enclosing comprehension.
+/// `bound` carries comprehension-local bindings down the tree.
+fn expr_free_vars(e: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeSet<String>) {
     match &e.kind {
         ExprKind::Lit(_) => {}
         ExprKind::Var(v) => {
-            out.insert(v.clone());
+            if !bound.contains(v) {
+                out.insert(v.clone());
+            }
         }
-        ExprKind::List(xs) => xs.iter().for_each(|x| expr_vars(x, out)),
+        ExprKind::List(xs) => xs.iter().for_each(|x| expr_free_vars(x, bound, out)),
+        ExprKind::ListComp {
+            var,
+            list,
+            filter,
+            body,
+        } => {
+            expr_free_vars(list, bound, out);
+            bound.insert(var.clone());
+            if let Some(f) = filter {
+                expr_free_vars(f, bound, out);
+            }
+            if let Some(b) = body {
+                expr_free_vars(b, bound, out);
+            }
+            bound.remove(var);
+        }
+        ExprKind::Quantifier {
+            var, list, filter, ..
+        } => {
+            expr_free_vars(list, bound, out);
+            bound.insert(var.clone());
+            if let Some(f) = filter {
+                expr_free_vars(f, bound, out);
+            }
+            bound.remove(var);
+        }
+        ExprKind::PatternPred { pattern } => {
+            // Pattern predicates may not introduce unbound variables (TCK
+            // Pattern1): every named var must already be in scope, so they
+            // are all free variables here. Prop exprs see the same scope.
+            for part in &pattern.parts {
+                match part {
+                    PatternPart::Node(n) => {
+                        if let Some(v) = &n.var
+                            && !bound.contains(v)
+                        {
+                            out.insert(v.clone());
+                        }
+                        for (_, pe) in &n.props {
+                            expr_free_vars(pe, bound, out);
+                        }
+                    }
+                    PatternPart::Rel(r) => {
+                        if let Some(v) = &r.var
+                            && !bound.contains(v)
+                        {
+                            out.insert(v.clone());
+                        }
+                        for (_, pe) in &r.props {
+                            expr_free_vars(pe, bound, out);
+                        }
+                    }
+                }
+            }
+        }
+        ExprKind::PatternComp { pattern, body } => {
+            // pattern prop exprs see the outer env plus earlier-bound
+            // pattern vars; approximate by collecting them as free with
+            // current bindings, then bind all pattern vars for the body.
+            for part in &pattern.parts {
+                match part {
+                    PatternPart::Node(n) => {
+                        for (_, pe) in &n.props {
+                            expr_free_vars(pe, bound, out);
+                        }
+                    }
+                    PatternPart::Rel(r) => {
+                        for (_, pe) in &r.props {
+                            expr_free_vars(pe, bound, out);
+                        }
+                    }
+                }
+            }
+            let mut added = Vec::new();
+            for part in &pattern.parts {
+                match part {
+                    PatternPart::Node(n) => {
+                        if let Some(v) = &n.var {
+                            added.push(v.clone());
+                        }
+                    }
+                    PatternPart::Rel(r) => {
+                        if let Some(v) = &r.var {
+                            added.push(v.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(pv) = &pattern.path_var {
+                added.push(pv.clone());
+            }
+            for v in &added {
+                bound.insert(v.clone());
+            }
+            expr_free_vars(body, bound, out);
+            for v in &added {
+                bound.remove(v);
+            }
+        }
         ExprKind::Prop { base, .. } | ExprKind::LabelTest { expr: base, .. } => {
-            expr_vars(base, out)
+            expr_free_vars(base, bound, out)
         }
         ExprKind::Index { base, idx } => {
-            expr_vars(base, out);
-            expr_vars(idx, out);
+            expr_free_vars(base, bound, out);
+            expr_free_vars(idx, bound, out);
         }
-        ExprKind::Unary { expr, .. } => expr_vars(expr, out),
+        ExprKind::Unary { expr, .. } => expr_free_vars(expr, bound, out),
         ExprKind::Binary { left, right, .. } => {
-            expr_vars(left, out);
-            expr_vars(right, out);
+            expr_free_vars(left, bound, out);
+            expr_free_vars(right, bound, out);
         }
-        ExprKind::IsNull { expr, .. } => expr_vars(expr, out),
+        ExprKind::IsNull { expr, .. } => expr_free_vars(expr, bound, out),
         ExprKind::In { expr, list, .. } => {
-            expr_vars(expr, out);
-            expr_vars(list, out);
+            expr_free_vars(expr, bound, out);
+            expr_free_vars(list, bound, out);
         }
         ExprKind::StrPred { expr, pattern, .. } => {
-            expr_vars(expr, out);
-            expr_vars(pattern, out);
+            expr_free_vars(expr, bound, out);
+            expr_free_vars(pattern, bound, out);
         }
         ExprKind::Case {
             operand,
@@ -107,17 +215,17 @@ fn expr_vars(e: &Expr, out: &mut BTreeSet<String>) {
             else_,
         } => {
             if let Some(o) = operand {
-                expr_vars(o, out);
+                expr_free_vars(o, bound, out);
             }
             for (w, t) in whens {
-                expr_vars(w, out);
-                expr_vars(t, out);
+                expr_free_vars(w, bound, out);
+                expr_free_vars(t, bound, out);
             }
             if let Some(el) = else_ {
-                expr_vars(el, out);
+                expr_free_vars(el, bound, out);
             }
         }
-        ExprKind::Call { args, .. } => args.iter().for_each(|a| expr_vars(a, out)),
+        ExprKind::Call { args, .. } => args.iter().for_each(|a| expr_free_vars(a, bound, out)),
     }
 }
 
@@ -151,6 +259,44 @@ fn outer_atoms(e: &Expr, inside: bool, out: &mut Vec<Expr>) {
             let inner = inside || is_aggregate_name(name);
             for a in args {
                 outer_atoms(a, inner, out);
+            }
+        }
+        // Comprehension filter/body evaluate per-element in an inner scope:
+        // their vars are not grouping atoms. Only the `list` expression and
+        // pattern property exprs live in the outer (aggregating) context.
+        ExprKind::ListComp { list, .. } => outer_atoms(list, inside, out),
+        // quantifier filter is an inner per-element scope, like a comp body
+        ExprKind::Quantifier { list, .. } => outer_atoms(list, inside, out),
+        ExprKind::PatternPred { pattern } => {
+            for part in &pattern.parts {
+                match part {
+                    PatternPart::Node(n) => {
+                        for (_, pe) in &n.props {
+                            outer_atoms(pe, inside, out);
+                        }
+                    }
+                    PatternPart::Rel(r) => {
+                        for (_, pe) in &r.props {
+                            outer_atoms(pe, inside, out);
+                        }
+                    }
+                }
+            }
+        }
+        ExprKind::PatternComp { pattern, .. } => {
+            for part in &pattern.parts {
+                match part {
+                    PatternPart::Node(n) => {
+                        for (_, pe) in &n.props {
+                            outer_atoms(pe, inside, out);
+                        }
+                    }
+                    PatternPart::Rel(r) => {
+                        for (_, pe) in &r.props {
+                            outer_atoms(pe, inside, out);
+                        }
+                    }
+                }
             }
         }
         _ => {
@@ -209,6 +355,56 @@ fn collect_child_exprs<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         ExprKind::Call { args, .. } => {
             for a in args {
                 f(a);
+            }
+        }
+        ExprKind::ListComp {
+            list, filter, body, ..
+        } => {
+            f(list);
+            if let Some(fl) = filter {
+                f(fl);
+            }
+            if let Some(b) = body {
+                f(b);
+            }
+        }
+        ExprKind::PatternComp { pattern, body } => {
+            for part in &pattern.parts {
+                match part {
+                    PatternPart::Node(n) => {
+                        for (_, pe) in &n.props {
+                            f(pe);
+                        }
+                    }
+                    PatternPart::Rel(r) => {
+                        for (_, pe) in &r.props {
+                            f(pe);
+                        }
+                    }
+                }
+            }
+            f(body);
+        }
+        ExprKind::Quantifier { list, filter, .. } => {
+            f(list);
+            if let Some(fl) = filter {
+                f(fl);
+            }
+        }
+        ExprKind::PatternPred { pattern } => {
+            for part in &pattern.parts {
+                match part {
+                    PatternPart::Node(n) => {
+                        for (_, pe) in &n.props {
+                            f(pe);
+                        }
+                    }
+                    PatternPart::Rel(r) => {
+                        for (_, pe) in &r.props {
+                            f(pe);
+                        }
+                    }
+                }
             }
         }
         ExprKind::Lit(_) | ExprKind::Var(_) => {}
@@ -286,6 +482,21 @@ fn check_agg_grouping(
     Ok(())
 }
 
+/// Does `e` contain a pattern predicate anywhere (including inside
+/// comprehensions)?
+fn has_pattern_pred(e: &Expr) -> bool {
+    if matches!(e.kind, ExprKind::PatternPred { .. }) {
+        return true;
+    }
+    let mut found = false;
+    collect_child_exprs(e, &mut |c| {
+        if !found {
+            found = has_pattern_pred(c);
+        }
+    });
+    found
+}
+
 fn check_vars(e: &Expr, scope: &BTreeSet<String>, what: &str) -> Result<(), ExecError> {
     let mut vs = BTreeSet::new();
     expr_vars(e, &mut vs);
@@ -318,6 +529,7 @@ enum VarKind {
     Edge,
     Path,
     List,
+    Scalar,
     Other,
 }
 
@@ -330,6 +542,11 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                 for pat in &m.patterns {
                     // pass 1: bind all vars + check rel uniqueness
                     if let Some(pv) = &pat.path_var {
+                        // VariableAlreadyBound: a path var name must be fresh
+                        // in the whole query scope and within this clause.
+                        if scope.contains(pv) {
+                            return Err(verr(format!("variable `{pv}` is already bound")));
+                        }
                         scope.insert(pv.clone());
                         kinds.insert(pv.clone(), VarKind::Path);
                     }
@@ -421,26 +638,26 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                         }
                     }
                 }
-                // projection item vars must be in scope
+                // projection item vars must be in scope; pattern predicates
+                // are only legal in WHERE clauses (TCK Pattern1 [22],[23])
                 let proj_names: BTreeSet<String> =
                     proj_bind_names(p).into_iter().flatten().collect();
                 for item in &p.items {
+                    if has_pattern_pred(item) {
+                        return Err(verr("pattern predicate not allowed in projection"));
+                    }
                     check_vars(item, &scope, "projection")?;
                     check_agg_grouping(item, &p.items, &proj_names)?;
                 }
-                // WITH WHERE sees only projected names
+                // WITH WHERE sees incoming scope plus projected names
+                // (unprojected pre-WITH vars remain visible, TCK WithWhere1).
                 let names: BTreeSet<String> = proj_bind_names(p).into_iter().flatten().collect();
                 if let Some(w) = &p.where_ {
                     if contains_aggregate(w) {
                         return Err(verr("aggregation is not allowed in WITH WHERE"));
                     }
-                    let mut vs = BTreeSet::new();
-                    expr_vars(w, &mut vs);
-                    for v in vs {
-                        if !names.contains(&v) {
-                            return Err(verr(format!("undefined variable `{v}` in WITH WHERE")));
-                        }
-                    }
+                    let wscope: BTreeSet<String> = scope.union(&names).cloned().collect();
+                    check_vars(w, &wscope, "WITH WHERE")?;
                 }
                 // ORDER BY scope: WITH sees only its projected names;
                 // RETURN additionally sees pre-projection vars, except
@@ -449,7 +666,7 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                 for item in &p.items {
                     expr_vars(item, &mut item_vars);
                 }
-                let ob_scope: BTreeSet<String> = if is_with || p.distinct {
+                let ob_scope: BTreeSet<String> = if p.distinct {
                     names.iter().cloned().collect()
                 } else {
                     names
@@ -509,7 +726,14 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                     let Some(nm) = bn else { continue };
                     let k = match &item.kind {
                         ExprKind::Var(v) => old_kinds.get(v).copied().unwrap_or(VarKind::Other),
-                        ExprKind::List(_) => VarKind::List,
+                        ExprKind::List(_)
+                        | ExprKind::ListComp { .. }
+                        | ExprKind::PatternComp { .. } => VarKind::List,
+                        ExprKind::Quantifier { .. } | ExprKind::PatternPred { .. } => {
+                            VarKind::Scalar
+                        }
+                        ExprKind::Lit(Value::Null) => VarKind::Other,
+                        ExprKind::Lit(_) => VarKind::Scalar,
                         _ => VarKind::Other,
                     };
                     kinds.insert(nm.clone(), k);
@@ -601,7 +825,7 @@ fn null_extend(m: &MatchClause, binding: &Binding) -> Binding {
 
 /// Match one pattern against one incoming (binding, used) pair, pushing all
 /// resulting (binding, used) pairs onto `out`.
-fn match_pattern(
+pub(crate) fn match_pattern(
     pat: &Pattern,
     binding: Binding,
     used: BTreeSet<EdgeId>,
@@ -1022,8 +1246,11 @@ fn run_projection(
         })
         .collect();
 
-    // (out_binding, row_values, order_keys)
-    let mut triples: Vec<(Binding, Vec<Value>, Vec<(Value, bool)>)> = Vec::new();
+    // (out_binding, row_values, order_keys, src_binding)
+    // src_binding is the incoming row (non-aggregating) or group rep
+    // (aggregating); WITH ... WHERE evaluates against it overlaid with the
+    // projected values so unprojected incoming vars stay visible.
+    let mut triples: Vec<(Binding, Vec<Value>, Vec<(Value, bool)>, Binding)> = Vec::new();
 
     if !has_agg {
         for b in &table {
@@ -1045,7 +1272,7 @@ fn run_projection(
                 let v = eval(&o.expr, &oenv, None, ctx)?;
                 keys.push((v, o.desc));
             }
-            triples.push((ob, row, keys));
+            triples.push((ob, row, keys, b.clone()));
         }
     } else {
         // Grouping keys: maximal non-aggregate subexpressions of projection
@@ -1100,21 +1327,22 @@ fn run_projection(
                 let v = eval(&o.expr, &oenv, Some(&gctx), ctx)?;
                 keys.push((v, o.desc));
             }
-            triples.push((ob, row, keys));
+            triples.push((ob, row, keys, rep.clone()));
         }
     }
 
     // DISTINCT on output rows (before ORDER BY/SKIP/LIMIT).
     if p.distinct {
         let mut seen = BTreeSet::new();
-        triples.retain(|(_, row, _)| seen.insert(canonical_row_key(row)));
+        triples.retain(|(_, row, _, _)| seen.insert(canonical_row_key(row)));
     }
 
-    // WITH ... WHERE filters on the projected scope.
+    // WITH ... WHERE: incoming bindings overlaid with projected values.
     if let Some(w) = &p.where_ {
         let mut kept = Vec::new();
         for t in triples {
-            if truthy(&eval(w, &t.0, None, ctx)?)? {
+            let wenv = overlay_row(&t.3, &bind_names, &t.1);
+            if truthy(&eval(w, &wenv, None, ctx)?)? {
                 kept.push(t);
             }
         }

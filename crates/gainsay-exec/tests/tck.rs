@@ -35,12 +35,15 @@ struct Step {
     table: Vec<Vec<String>>,
 }
 
+#[derive(Clone)]
 struct Scenario {
     #[allow(dead_code)]
     file: String,
     name: String,
     steps: Vec<Step>,
     outline: bool,
+    /// `Examples:` table rows (header first) for scenario outlines.
+    examples: Vec<Vec<String>>,
 }
 
 fn parse_feature(path: &Path, src: &str) -> Vec<Scenario> {
@@ -54,6 +57,7 @@ fn parse_feature(path: &Path, src: &str) -> Vec<Scenario> {
 
     // We accumulate background steps in `bg` once Background: is seen.
     let mut bg: Vec<Step> = Vec::new();
+    let mut in_examples = false;
 
     // flush pending into bg (background section) or current scenario
     macro_rules! flush {
@@ -79,6 +83,14 @@ fn parse_feature(path: &Path, src: &str) -> Vec<Scenario> {
         if t.starts_with("Scenario Outline:") || t.starts_with("Scenario:") {
             flush!();
             pending_is_background = false;
+            in_examples = false;
+        }
+        if t.starts_with("Background:") {
+            in_examples = false;
+        }
+        if t.starts_with("Examples:") || t.starts_with("Example:") {
+            in_examples = true;
+            continue;
         }
         if t.starts_with("Scenario Outline:") {
             if let Some(mut s) = cur.take() {
@@ -94,6 +106,7 @@ fn parse_feature(path: &Path, src: &str) -> Vec<Scenario> {
                     .to_string(),
                 steps: Vec::new(),
                 outline: true,
+                examples: Vec::new(),
             });
             pending.clear();
             last_kw = Kw::Given;
@@ -109,6 +122,7 @@ fn parse_feature(path: &Path, src: &str) -> Vec<Scenario> {
                 name: rest.trim().to_string(),
                 steps: Vec::new(),
                 outline: false,
+                examples: Vec::new(),
             });
             pending.clear();
             last_kw = Kw::Given;
@@ -156,7 +170,11 @@ fn parse_feature(path: &Path, src: &str) -> Vec<Scenario> {
                 .split('|')
                 .map(|c| gherkin_unescape(c.trim()))
                 .collect();
-            if let Some(st) = sink.last_mut() {
+            if in_examples {
+                if let Some(sc) = cur.as_mut() {
+                    sc.examples.push(cells);
+                }
+            } else if let Some(st) = sink.last_mut() {
                 st.table.push(cells);
             }
         }
@@ -166,7 +184,44 @@ fn parse_feature(path: &Path, src: &str) -> Vec<Scenario> {
         s.steps.splice(0..0, bg.iter().cloned());
         scenarios.push(s);
     }
-    scenarios
+    // expand scenario outlines: one scenario per Examples row
+    let mut expanded: Vec<Scenario> = Vec::new();
+    for sc in scenarios {
+        if sc.outline && sc.examples.len() > 1 {
+            let header = sc.examples[0].clone();
+            for row in &sc.examples[1..] {
+                let map: BTreeMap<String, String> = header
+                    .iter()
+                    .zip(row.iter())
+                    .map(|(h, v)| (h.trim().to_string(), v.clone()))
+                    .collect();
+                let mut s = sc.clone();
+                s.outline = false;
+                s.name = subst_placeholders(&s.name, &map);
+                for st in &mut s.steps {
+                    st.text = subst_placeholders(&st.text, &map);
+                    if let Some(d) = &mut st.doc {
+                        *d = subst_placeholders(d, &map);
+                    }
+                    for c in st.table.iter_mut().flatten() {
+                        *c = subst_placeholders(c, &map);
+                    }
+                }
+                expanded.push(s);
+            }
+        } else {
+            expanded.push(sc);
+        }
+    }
+    expanded
+}
+
+fn subst_placeholders(s: &str, map: &BTreeMap<String, String>) -> String {
+    let mut out = s.to_string();
+    for (k, v) in map {
+        out = out.replace(&format!("<{k}>"), v);
+    }
+    out
 }
 
 fn collect_features(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -207,6 +262,399 @@ fn gherkin_unescape(s: &str) -> String {
 
 // Expected-cell parsing
 // ---------------------------------------------------------------------------
+
+/// An expected table cell: either a scalar value or a graph-entity pattern
+/// (node `(:A {p: 1})`, edge `[:T]`, path `<(:A)-[:T]->(:B)>`, or lists of
+/// those). Entity patterns match structurally against the actual graph.
+#[derive(Clone, Debug)]
+enum Expected {
+    Val(Value),
+    Pat(Pat),
+}
+
+#[derive(Clone, Debug)]
+enum Pat {
+    Node(EntDesc),
+    Edge(EntDesc),
+    Path(Vec<PathElem>),
+    List(Vec<Pat>),
+}
+
+#[derive(Clone, Debug, Default)]
+struct EntDesc {
+    /// labels for nodes, types for edges
+    names: Vec<String>,
+    props: Vec<(String, Value)>,
+}
+
+#[derive(Clone, Debug)]
+enum PathElem {
+    Node(EntDesc),
+    /// dir: true = `-[...]->` (src=prev,dst=next), false = `<-[...]-`
+    Edge(EntDesc, bool),
+}
+
+/// Parse a TCK result cell. Scalars go through `cell_value`; entity
+/// descriptors parse into `Pat`. Returns None when unrepresentable.
+fn cell_expected(s: &str) -> Option<Expected> {
+    let s = s.trim();
+    if let Some(p) = parse_pat(s) {
+        return Some(Expected::Pat(p));
+    }
+    cell_value(s).map(Expected::Val)
+}
+
+fn parse_pat(s: &str) -> Option<Pat> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('(') {
+        let (desc, used) = parse_ent_inner(rest, ')')?;
+        if s[used + 1..].trim().is_empty() {
+            return Some(Pat::Node(desc));
+        }
+        return None;
+    }
+    if s.starts_with('<') {
+        return parse_path(s).map(Pat::Path);
+    }
+    if s.starts_with('[') {
+        if s.len() < 2 {
+            return None;
+        }
+        let inner = &s[1..s.len() - 1];
+        let t = inner.trim_start();
+        // edge descriptor `[:T ...]` or list of entity patterns
+        if t.starts_with(':') {
+            let (desc, used) = parse_ent_inner(t, ']')?;
+            if t[used..].trim().is_empty() {
+                return Some(Pat::Edge(desc));
+            }
+            return None;
+        }
+        if t.starts_with('(') || t.starts_with('<') || t.starts_with('[') {
+            let mut items = Vec::new();
+            for part in split_commas(inner) {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                items.push(parse_pat(p)?);
+            }
+            return Some(Pat::List(items));
+        }
+    }
+    None
+}
+
+/// Parse entity body up to `closer`: `:A:B {k: v}` or `{k: v}` or empty.
+/// `s` starts just after the opening bracket; returns (desc, bytes consumed
+/// including the closer).
+fn parse_ent_inner(s: &str, closer: char) -> Option<(EntDesc, usize)> {
+    // find matching closer at depth 0 (props may contain nested []/{})
+    let mut depth = 0i32;
+    let mut in_str: Option<char> = None;
+    let mut esc = false;
+    let mut end = None;
+    for (i, c) in s.char_indices() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if c == '\\' && in_str.is_some() {
+            esc = true;
+            continue;
+        }
+        match in_str {
+            Some(q) if c == q => in_str = None,
+            None if c == '\'' || c == '"' => in_str = Some(c),
+            _ => {}
+        }
+        if in_str.is_some() {
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 && c == closer {
+                    end = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let end = end?;
+    let body = &s[..end];
+    let mut desc = EntDesc::default();
+    // split off {props} tail
+    let (names_part, props_part) = match body.find('{') {
+        Some(i) => (&body[..i], Some(&body[i..])),
+        None => (body, None),
+    };
+    let names = names_part.trim();
+    if !names.is_empty() {
+        let n = names.strip_prefix(':').unwrap_or(names);
+        for part in n.split(':') {
+            let p = part.trim();
+            if !p.is_empty() {
+                desc.names.push(p.to_string());
+            }
+        }
+    }
+    if let Some(pp) = props_part {
+        let pp = pp.trim();
+        let inner = pp.strip_prefix('{')?.strip_suffix('}')?;
+        for kv in split_commas(inner) {
+            let kv = kv.trim();
+            if kv.is_empty() {
+                continue;
+            }
+            let (k, v) = kv.split_once(':')?;
+            desc.props
+                .push((k.trim().to_string(), cell_value(v.trim())?));
+        }
+    }
+    Some((desc, end + 1))
+}
+
+/// `<node (edge node)* >` path descriptor.
+fn parse_path(s: &str) -> Option<Vec<PathElem>> {
+    let inner = s.strip_prefix('<')?.strip_suffix('>')?;
+    let b = inner.as_bytes();
+    let mut i = 0usize;
+    let mut elems = Vec::new();
+    // first node
+    if b.get(i) != Some(&b'(') {
+        return None;
+    }
+    let (d, used) = parse_ent_inner(&inner[i + 1..], ')')?;
+    elems.push(PathElem::Node(d));
+    i += 1 + used;
+    while i < b.len() {
+        // connector before edge: `-` (out) or `<-` (in)
+        let out_dir = if inner[i..].starts_with("<-") {
+            i += 2;
+            false
+        } else if inner[i..].starts_with('-') {
+            i += 1;
+            true
+        } else {
+            return None;
+        };
+        if b.get(i) != Some(&b'[') {
+            return None;
+        }
+        let (d, used) = parse_ent_inner(&inner[i + 1..], ']')?;
+        elems.push(PathElem::Edge(d, out_dir));
+        i += 1 + used;
+        // connector after edge: `->` (out) or `-` (in)
+        if out_dir {
+            if !inner[i..].starts_with("->") {
+                return None;
+            }
+            i += 2;
+        } else {
+            if !inner[i..].starts_with('-') || inner[i..].starts_with("->") {
+                return None;
+            }
+            i += 1;
+        }
+        if b.get(i) != Some(&b'(') {
+            return None;
+        }
+        let (d, used) = parse_ent_inner(&inner[i + 1..], ')')?;
+        elems.push(PathElem::Node(d));
+        i += 1 + used;
+    }
+    if i != b.len() {
+        return None;
+    }
+    Some(elems)
+}
+
+// Structural matching of expected entity patterns against actual values.
+// ---------------------------------------------------------------------------
+
+fn value_eq_cell(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(x), Value::Float(y)) => {
+            if *x == 0.0 && *y == 0.0 {
+                true
+            } else {
+                x == y
+            }
+        }
+        (Value::List(xs), Value::List(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| value_eq_cell(x, y))
+        }
+        _ => a == b,
+    }
+}
+
+/// `actual_names`/`actual_props` are expected to be small; linear scans fine.
+fn ent_matches<F>(desc: &EntDesc, actual: F) -> bool
+where
+    F: FnOnce() -> (Vec<String>, Vec<(String, Value)>),
+{
+    let (names, props) = actual();
+    desc.names.iter().all(|n| names.contains(n))
+        && desc
+            .props
+            .iter()
+            .all(|(k, v)| props.iter().any(|(ak, av)| ak == k && value_eq_cell(av, v)))
+}
+
+fn node_desc_matches(d: &EntDesc, n: &gainsay_graph::Node) -> bool {
+    ent_matches(d, || {
+        (
+            n.labels.iter().cloned().collect(),
+            n.props
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+    })
+}
+
+fn edge_desc_matches(d: &EntDesc, e: &gainsay_graph::Edge) -> bool {
+    ent_matches(d, || {
+        (
+            vec![e.ty.clone()],
+            e.props
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+    })
+}
+
+fn pat_matches(p: &Pat, v: &Value, g: &Graph, sort_lists: bool) -> bool {
+    match (p, v) {
+        (Pat::Node(d), Value::Node(id)) => g.node(*id).is_some_and(|n| node_desc_matches(d, n)),
+        (Pat::Edge(d), Value::Edge(id)) => g.edge(*id).is_some_and(|e| edge_desc_matches(d, e)),
+        (Pat::List(ps), Value::List(vs)) => {
+            if ps.len() != vs.len() {
+                return false;
+            }
+            if sort_lists {
+                let mut used = vec![false; vs.len()];
+                pat_list_match(ps, vs, g, sort_lists, &mut used, 0)
+            } else {
+                ps.iter()
+                    .zip(vs)
+                    .all(|(p, v)| pat_matches(p, v, g, sort_lists))
+            }
+        }
+        (Pat::Path(elems), Value::Path(steps)) => {
+            if elems.len() != 2 * steps.len() - 1 {
+                return false;
+            }
+            for (i, el) in elems.iter().enumerate() {
+                if i % 2 == 0 {
+                    let PathElem::Node(d) = el else { return false };
+                    let node_id = steps[i / 2].node;
+                    if !g.node(node_id).is_some_and(|n| node_desc_matches(d, n)) {
+                        return false;
+                    }
+                } else {
+                    let PathElem::Edge(d, out_dir) = el else {
+                        return false;
+                    };
+                    let step = &steps[i / 2 + 1];
+                    let Some(eid) = step.edge else { return false };
+                    let Some(e) = g.edge(eid) else { return false };
+                    let prev = steps[i / 2].node;
+                    let next = step.node;
+                    let dir_ok = if *out_dir {
+                        e.src == prev && e.dst == next
+                    } else {
+                        e.src == next && e.dst == prev
+                    };
+                    if !dir_ok || !edge_desc_matches(d, e) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn pat_list_match(
+    ps: &[Pat],
+    vs: &[Value],
+    g: &Graph,
+    sort_lists: bool,
+    used: &mut [bool],
+    i: usize,
+) -> bool {
+    if i == ps.len() {
+        return true;
+    }
+    for (j, v) in vs.iter().enumerate() {
+        if !used[j] && pat_matches(&ps[i], v, g, sort_lists) {
+            used[j] = true;
+            if pat_list_match(ps, vs, g, sort_lists, used, i + 1) {
+                return true;
+            }
+            used[j] = false;
+        }
+    }
+    false
+}
+
+fn cell_matches(e: &Expected, v: &Value, g: &Graph, sort_lists: bool) -> bool {
+    match e {
+        Expected::Val(ev) => canon(ev, sort_lists) == canon(v, sort_lists),
+        Expected::Pat(p) => pat_matches(p, v, g, sort_lists),
+    }
+}
+
+fn row_matches(er: &[Expected], ar: &[Value], g: &Graph, sort_lists: bool) -> bool {
+    er.len() == ar.len()
+        && er
+            .iter()
+            .zip(ar)
+            .all(|(e, v)| cell_matches(e, v, g, sort_lists))
+}
+
+/// Bipartite match of expected rows to actual rows (unordered results).
+fn rows_match(
+    expected: &[Vec<Expected>],
+    actual: &[Vec<Value>],
+    g: &Graph,
+    sort_lists: bool,
+) -> bool {
+    if expected.len() != actual.len() || expected.len() > 40 {
+        return false;
+    }
+    let mut used = vec![false; actual.len()];
+    rows_rec(expected, actual, g, sort_lists, &mut used, 0)
+}
+
+fn rows_rec(
+    expected: &[Vec<Expected>],
+    actual: &[Vec<Value>],
+    g: &Graph,
+    sort_lists: bool,
+    used: &mut [bool],
+    i: usize,
+) -> bool {
+    if i == expected.len() {
+        return true;
+    }
+    for (j, ar) in actual.iter().enumerate() {
+        if !used[j] && row_matches(&expected[i], ar, g, sort_lists) {
+            used[j] = true;
+            if rows_rec(expected, actual, g, sort_lists, used, i + 1) {
+                return true;
+            }
+            used[j] = false;
+        }
+    }
+    false
+}
 
 /// Parse a TCK result cell into a Value. Returns None for cells we cannot
 /// represent (node/edge/path descriptors, maps) - the scenario is skipped.
@@ -471,7 +919,14 @@ fn run_scenario(sc: &Scenario) -> Result<String, String> {
                 if text.starts_with("the result should be") {
                     let ordered = text.contains("in order");
                     let sort_lists = text.contains("ignoring element order for lists");
-                    return finish_cmp(sc, ctx.outcome.take(), &st.table, ordered, sort_lists);
+                    return finish_cmp(
+                        sc,
+                        ctx.outcome.take(),
+                        &ctx.graph,
+                        &st.table,
+                        ordered,
+                        sort_lists,
+                    );
                 } else if text.contains("should be raised") {
                     // error expectation: parse error satisfies SyntaxError at
                     // compile time; exec error satisfies runtime/any time.
@@ -516,6 +971,7 @@ fn outcome_kind(o: &Option<Outcome>) -> &'static str {
 fn finish_cmp(
     sc: &Scenario,
     outcome: Option<Outcome>,
+    graph: &Graph,
     table: &[Vec<String>],
     ordered: bool,
     sort_lists: bool,
@@ -524,11 +980,11 @@ fn finish_cmp(
         return Err("SKIP:empty expectation table".into());
     }
     let header = &table[0];
-    let mut expected: Vec<Vec<Value>> = Vec::new();
+    let mut expected: Vec<Vec<Expected>> = Vec::new();
     for row in &table[1..] {
         let mut vals = Vec::new();
         for c in row {
-            match cell_value(c) {
+            match cell_expected(c) {
                 Some(v) => vals.push(v),
                 None => return Err(format!("SKIP:unrepresentable cell '{c}' in {}", sc.name)),
             }
@@ -551,24 +1007,34 @@ fn finish_cmp(
         ));
     }
     let actual: Vec<Vec<Value>> = rs.rows.clone();
-    if ordered {
-        let a: Vec<String> = actual.iter().map(|r| canon_row(r, sort_lists)).collect();
-        let e: Vec<String> = expected.iter().map(|r| canon_row(r, sort_lists)).collect();
-        if a != e {
-            return Err(format!(
-                "FAIL: ordered mismatch\n  expected: {e:?}\n  actual:   {a:?}"
-            ));
-        }
+    let matched = if ordered {
+        expected.len() == actual.len()
+            && expected
+                .iter()
+                .zip(&actual)
+                .all(|(e, a)| row_matches(e, a, graph, sort_lists))
     } else {
-        let mut a: Vec<String> = actual.iter().map(|r| canon_row(r, sort_lists)).collect();
-        let mut e: Vec<String> = expected.iter().map(|r| canon_row(r, sort_lists)).collect();
-        a.sort();
-        e.sort();
-        if a != e {
-            return Err(format!(
-                "FAIL: bag mismatch\n  expected: {e:?}\n  actual:   {a:?}"
-            ));
-        }
+        rows_match(&expected, &actual, graph, sort_lists)
+    };
+    if !matched {
+        // scalar-only fast path gives nicer diffs
+        let e: Vec<String> = expected
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| match c {
+                        Expected::Val(v) => canon(v, sort_lists),
+                        Expected::Pat(_) => "<pat>".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect();
+        let a: Vec<String> = actual.iter().map(|r| canon_row(r, sort_lists)).collect();
+        return Err(format!(
+            "FAIL: {} mismatch\n  expected: {e:?}\n  actual:   {a:?}",
+            if ordered { "ordered" } else { "bag" }
+        ));
     }
     Ok("pass".into())
 }

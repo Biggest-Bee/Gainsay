@@ -235,6 +235,10 @@ fn is_atomic(k: &ExprKind) -> bool {
         k,
         ExprKind::Lit(_)
             | ExprKind::List(_)
+            | ExprKind::ListComp { .. }
+            | ExprKind::PatternComp { .. }
+            | ExprKind::Quantifier { .. }
+            | ExprKind::PatternPred { .. }
             | ExprKind::Var(_)
             | ExprKind::Call { .. }
             | ExprKind::LabelTest { .. }
@@ -264,7 +268,11 @@ fn print_base(e: &Expr, s: &mut String) {
         | ExprKind::Index { .. }
         | ExprKind::LabelTest { .. }
         | ExprKind::Call { .. }
-        | ExprKind::List(_) => print_expr(e, s),
+        | ExprKind::List(_)
+        | ExprKind::ListComp { .. }
+        | ExprKind::PatternComp { .. }
+        | ExprKind::Quantifier { .. }
+        | ExprKind::PatternPred { .. } => print_expr(e, s),
         _ => {
             s.push('(');
             print_expr(e, s);
@@ -420,6 +428,58 @@ fn print_expr(e: &Expr, s: &mut String) {
                 }
             }
             s.push(')');
+        }
+        ExprKind::ListComp {
+            var,
+            list,
+            filter,
+            body,
+        } => {
+            s.push('[');
+            write_ident(s, var);
+            s.push_str(" IN ");
+            print_expr(list, s);
+            if let Some(f) = filter {
+                s.push_str(" WHERE ");
+                print_expr(f, s);
+            }
+            if let Some(b) = body {
+                s.push_str(" | ");
+                print_expr(b, s);
+            }
+            s.push(']');
+        }
+        ExprKind::PatternComp { pattern, body } => {
+            s.push('[');
+            print_pattern(pattern, s);
+            s.push_str(" | ");
+            print_expr(body, s);
+            s.push(']');
+        }
+        ExprKind::Quantifier {
+            op,
+            var,
+            list,
+            filter,
+        } => {
+            s.push_str(match op {
+                QuantOp::All => "ALL",
+                QuantOp::Any => "ANY",
+                QuantOp::None => "NONE",
+                QuantOp::Single => "SINGLE",
+            });
+            s.push('(');
+            write_ident(s, var);
+            s.push_str(" IN ");
+            print_expr(list, s);
+            if let Some(f) = filter {
+                s.push_str(" WHERE ");
+                print_expr(f, s);
+            }
+            s.push(')');
+        }
+        ExprKind::PatternPred { pattern } => {
+            print_pattern(pattern, s);
         }
     }
 }
