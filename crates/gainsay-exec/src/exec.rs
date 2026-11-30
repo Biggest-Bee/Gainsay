@@ -96,9 +96,10 @@ fn exec_match(
         }
         for (b, _used) in states {
             if let Some(w) = &m.where_
-                && !truthy(&eval(w, &b, None, ctx)?)? {
-                    continue;
-                }
+                && !truthy(&eval(w, &b, None, ctx)?)?
+            {
+                continue;
+            }
             out.push(b);
         }
     }
@@ -363,9 +364,10 @@ fn expand_rel(
         // If the rel var was already bound, the path must reproduce it.
         if let Some(v) = &rp.var
             && let Some(bound) = st.binding.get(v)
-                && eval::eq3(bound, &rel_val)? != Some(true) {
-                    continue;
-                }
+            && eval::eq3(bound, &rel_val)? != Some(true)
+        {
+            continue;
+        }
         let mut b = st.binding.clone();
         if let Some(v) = &rp.var {
             b.insert(v.clone(), rel_val);
@@ -756,9 +758,10 @@ fn order_key(
     ctx: &mut Ctx<'_>,
 ) -> Result<Value, ExecError> {
     if let ExprKind::Var(v) = &e.kind
-        && let Some(&i) = alias_idx.get(v) {
-            return Ok(row.get(i).cloned().unwrap_or(Value::Null));
-        }
+        && let Some(&i) = alias_idx.get(v)
+    {
+        return Ok(row.get(i).cloned().unwrap_or(Value::Null));
+    }
     Ok(eval(e, env, group, ctx)?)
 }
 
