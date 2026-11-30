@@ -63,8 +63,7 @@ const RESERVED: &[&str] = &[
     "match", "optional", "where", "return", "with", "unwind", "as", "distinct", "order", "by",
     "skip", "limit", "asc", "desc", "and", "or", "xor", "not", "in", "is", "case", "when", "then",
     "else", "end", "create", "merge", "set", "delete", "remove", "foreach", "call", "yield",
-    "union", "all", "using", "load", "csv", "start", "commit", "periodic", "explain", "profile",
-    "require",
+    "union", "all", "using", "load", "csv", "commit", "periodic", "explain", "profile", "require",
 ];
 
 impl Parser {
@@ -590,6 +589,10 @@ impl Parser {
 
     fn parse_expr_inner(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
         let mut left = self.parse_prefix()?;
+        // openCypher chains comparisons: `a < b = c <> d` means
+        // `(a < b) AND (b = c) AND (c <> d)`. `chain_right` holds the
+        // shared middle operand of the most recent comparison.
+        let mut chain_right: Option<Expr> = None;
         loop {
             if matches!(self.cur(), Tok::Tilde) {
                 return Err(ParseError::unsupported(
@@ -626,18 +629,19 @@ impl Parser {
                     },
                     Span::new(llo, end.hi),
                 );
+                chain_right = None;
                 continue;
             }
             // `a NOT IN b`
             if self.at_kw("NOT")
                 && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(s)) if s.eq_ignore_ascii_case("in"))
             {
-                if 30 < min_bp {
+                if 36 < min_bp {
                     break;
                 }
                 self.bump(); // NOT
                 self.bump(); // IN
-                let right = self.parse_expr(31)?;
+                let right = self.parse_expr(37)?;
                 let end = right.span;
                 let llo = left.span.lo;
                 left = Expr::new(
@@ -648,6 +652,7 @@ impl Parser {
                     },
                     Span::new(llo, end.hi),
                 );
+                chain_right = None;
                 continue;
             }
             let Some((kind_maker, lbp, rbp)) = self.infix() else {
@@ -674,16 +679,46 @@ impl Parser {
             let llo = left.span.lo;
             match kind {
                 InfixKind::Bin(op) => {
+                    let is_cmp = matches!(
+                        op,
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                    );
+                    if is_cmp && chain_right.is_some() {
+                        // chained comparison: `a < b = c` -> `(a < b) AND (b = c)`
+                        let prev = chain_right.take().unwrap();
+                        let plo = prev.span.lo;
+                        let right = self.parse_expr(rbp)?;
+                        let end = right.span;
+                        let cmp = Expr::new(
+                            ExprKind::Binary {
+                                op,
+                                left: Box::new(prev),
+                                right: Box::new(right.clone()),
+                            },
+                            Span::new(plo, end.hi),
+                        );
+                        left = Expr::new(
+                            ExprKind::Binary {
+                                op: BinOp::And,
+                                left: Box::new(left),
+                                right: Box::new(cmp),
+                            },
+                            Span::new(llo, end.hi),
+                        );
+                        chain_right = Some(right);
+                        continue;
+                    }
                     let right = self.parse_expr(rbp)?;
                     let end = right.span;
                     left = Expr::new(
                         ExprKind::Binary {
                             op,
                             left: Box::new(left),
-                            right: Box::new(right),
+                            right: Box::new(right.clone()),
                         },
                         Span::new(llo, end.hi),
                     );
+                    chain_right = if is_cmp { Some(right) } else { None };
                 }
                 InfixKind::StrPred(op, negated) => {
                     let right = self.parse_expr(rbp)?;
@@ -697,6 +732,7 @@ impl Parser {
                         },
                         Span::new(llo, end.hi),
                     );
+                    chain_right = None;
                 }
                 InfixKind::In(negated) => {
                     let right = self.parse_expr(rbp)?;
@@ -709,6 +745,7 @@ impl Parser {
                         },
                         Span::new(llo, end.hi),
                     );
+                    chain_right = None;
                 }
             }
         }
@@ -736,7 +773,7 @@ impl Parser {
                     "and" => Some((InfixKind::Bin(BinOp::And), 20, 21)),
                     "xor" => Some((InfixKind::Bin(BinOp::Xor), 15, 16)),
                     "or" => Some((InfixKind::Bin(BinOp::Or), 10, 11)),
-                    "in" => Some((InfixKind::In(false), 30, 31)),
+                    "in" => Some((InfixKind::In(false), 36, 37)),
                     "starts" => {
                         if self.next_is_kw("with") {
                             Some((InfixKind::StrPred(StrPredOp::StartsWith, false), 30, 31))
@@ -776,6 +813,13 @@ impl Parser {
             Tok::Int(n) => {
                 self.bump();
                 ExprKind::Lit(Value::Int(n))
+            }
+            Tok::BigInt(_) => {
+                return Err(ParseError::syntax(
+                    span,
+                    "expression",
+                    "integer literal out of range",
+                ));
             }
             Tok::Float(f) => {
                 self.bump();
@@ -867,9 +911,47 @@ impl Parser {
             }
             Tok::LBracket => {
                 self.bump();
+                // pattern/list comprehensions contain `|` or `x IN ... [WHERE]`
+                // before the closing `]`; detect and mark Unsupported.
+                {
+                    let mut depth = 1usize;
+                    let mut i = self.pos;
+                    while i < self.toks.len() {
+                        match self.toks[i].tok {
+                            Tok::LBracket => depth += 1,
+                            Tok::RBracket => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            Tok::LParen | Tok::LBrace => {}
+                            Tok::Pipe if depth == 1 => {
+                                return Err(ParseError::unsupported(
+                                    self.toks[i].span,
+                                    "list/pattern comprehension",
+                                ));
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
                 let mut items = Vec::new();
                 if !matches!(self.cur(), Tok::RBracket) {
                     loop {
+                        // `[x IN list WHERE ...]` comprehension form
+                        if matches!(self.cur(), Tok::Ident(_))
+                            && matches!(
+                                self.toks.get(self.pos + 1).map(|t| &t.tok),
+                                Some(Tok::Ident(s)) if s.eq_ignore_ascii_case("in")
+                            )
+                        {
+                            return Err(ParseError::unsupported(
+                                self.cur_span(),
+                                "list comprehension",
+                            ));
+                        }
                         if matches!(self.cur(), Tok::Pipe) {
                             return Err(ParseError::unsupported(
                                 self.cur_span(),
@@ -904,6 +986,22 @@ impl Parser {
             }
             Tok::Dash => {
                 self.bump();
+                // `-9223372036854775808`: the magnitude overflows i64 but
+                // negated it is exactly i64::MIN.
+                if let Tok::BigInt(v) = self.cur() {
+                    let v = *v;
+                    self.bump();
+                    let neg = v
+                        .checked_neg()
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or_else(|| {
+                            ParseError::syntax(span, "expression", "integer literal out of range")
+                        })?;
+                    return Ok(Expr::new(
+                        ExprKind::Lit(Value::Int(neg)),
+                        Span::new(span.lo, self.prev_span().hi),
+                    ));
+                }
                 let operand = self.parse_expr(55)?;
                 let end = operand.span;
                 return Ok(Expr::new(

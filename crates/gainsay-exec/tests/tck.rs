@@ -154,7 +154,7 @@ fn parse_feature(path: &Path, src: &str) -> Vec<Scenario> {
             let cells: Vec<String> = t
                 .trim_matches('|')
                 .split('|')
-                .map(|c| c.trim().to_string())
+                .map(|c| gherkin_unescape(c.trim()))
                 .collect();
             if let Some(st) = sink.last_mut() {
                 st.table.push(cells);
@@ -183,6 +183,28 @@ fn collect_features(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 // ---------------------------------------------------------------------------
+/// Gherkin table cells escape `\` as `\\` and `|` as `\|`.
+fn gherkin_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('|') => out.push('|'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 // Expected-cell parsing
 // ---------------------------------------------------------------------------
 
@@ -335,6 +357,20 @@ struct Ctx {
     outcome: Option<Outcome>,
 }
 
+/// Canonical "any graph": two labeled nodes with props, two rel types,
+/// a self-loop and a cycle so patterns of all shapes can match.
+fn any_graph() -> Graph {
+    parse_create_script(
+        "CREATE (:A {v: 1, name: 'x'}), (:B {v: 2, name: 'y'}), \
+         (:A:B {v: 3}), (:C) \
+         CREATE (:A {v: 1, name: 'x'})-[:R {w: 1}]->(:B {v: 2, name: 'y'}), \
+         (:B {v: 2, name: 'y'})-[:S]->(:A:B {v: 3}), \
+         (:A:B {v: 3})-[:R]->(:A:B {v: 3}), \
+         (:C)-[:S]->(:C)",
+    )
+    .unwrap_or_else(|_| Graph::empty())
+}
+
 fn merge_graph(base: &Graph, add: &Graph) -> Graph {
     let noff = base.nodes.len() as u32;
     let eoff = base.edges.len() as u32;
@@ -396,8 +432,15 @@ fn run_scenario(sc: &Scenario) -> Result<String, String> {
         }
         match st.kw {
             Kw::Given => match text {
-                "an empty graph" | "any graph" => {
+                "an empty graph" => {
                     ctx.graph = Graph::empty();
+                }
+                "any graph" => {
+                    // TCK "any graph" = a graph of the runner's choosing.
+                    // Provide a small non-trivial graph so MATCH clauses
+                    // actually bind rows (needed for runtime type-error
+                    // scenarios like type(node)).
+                    ctx.graph = any_graph();
                 }
                 _ => {
                     skip = Some(format!("SKIP:given step '{text}'"));

@@ -173,9 +173,8 @@ pub fn cypher_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     match rank(a).cmp(&rank(b)) {
         Equal => match (a, b) {
             (Value::Int(x), Value::Int(y)) => x.cmp(y),
-            (Value::Int(x), Value::Float(y)) | (Value::Float(y), Value::Int(x)) => {
-                cmp_num(*x as f64, *y)
-            }
+            (Value::Int(x), Value::Float(y)) => cmp_num(*x as f64, *y),
+            (Value::Float(x), Value::Int(y)) => cmp_num(*x, *y as f64),
             (Value::Float(x), Value::Float(y)) => cmp_num(*x, *y),
             (Value::Str(x), Value::Str(y)) => x.cmp(y),
             (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
@@ -639,11 +638,8 @@ fn str_pred(op: StrPredOp, s: &Value, p: &Value, negated: bool) -> Result<Value,
         return Ok(Value::Null);
     }
     let (Value::Str(s), Value::Str(p)) = (s, p) else {
-        return Err(EvalError::Type(format!(
-            "string predicate expects strings, got {} and {}",
-            type_name(s),
-            type_name(p)
-        )));
+        // openCypher: non-string operands yield null, not a type error
+        return Ok(Value::Null);
     };
     let hit = match op {
         StartsWith => s.starts_with(p.as_str()),

@@ -249,21 +249,32 @@ pub fn unquote_string(s: &str) -> Result<String, String> {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{8}'),
+                Some('f') => out.push('\u{c}'),
+                Some('/') => out.push('/'),
                 Some('\\') => out.push('\\'),
                 Some('\'') => out.push('\''),
                 Some('"') => out.push('"'),
                 Some('`') => out.push('`'),
-                Some('u') => {
-                    // \u{XXXX}
-                    if chars.next() != Some('{') {
-                        return Err("bad unicode escape".into());
-                    }
+                Some(e @ ('u' | 'U')) => {
+                    // \uXXXX (4 hex), \UXXXXXXXX (8 hex), or \u{...}
                     let mut hex = String::new();
-                    for c2 in chars.by_ref() {
-                        if c2 == '}' {
-                            break;
+                    if chars.clone().next() == Some('{') {
+                        chars.next();
+                        for c2 in chars.by_ref() {
+                            if c2 == '}' {
+                                break;
+                            }
+                            hex.push(c2);
                         }
-                        hex.push(c2);
+                    } else {
+                        let want = if e == 'u' { 4 } else { 8 };
+                        for _ in 0..want {
+                            match chars.next() {
+                                Some(c2) if c2.is_ascii_hexdigit() => hex.push(c2),
+                                _ => return Err("bad unicode escape".into()),
+                            }
+                        }
                     }
                     let cp = u32::from_str_radix(&hex, 16).map_err(|e| e.to_string())?;
                     out.push(char::from_u32(cp).ok_or("bad codepoint")?);

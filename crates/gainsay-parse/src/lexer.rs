@@ -9,6 +9,7 @@ pub enum Tok {
     Ident(String),  // keywords and identifiers (case preserved)
     BIdent(String), // `backtick ident`
     Int(i64),
+    BigInt(i128), // positive integer literal that overflows i64 (e.g. 2^63)
     Float(f64),
     Str(String), // 'single' or "double" quoted
     LParen,
@@ -331,10 +332,12 @@ impl<'a> Lexer<'a> {
             let s = std::str::from_utf8(&self.src[self.pos + 2..i])
                 .map_err(|_| self.err(start, "bad utf8 in number"))?;
             let v = i64::from_str_radix(s, radix)
+                .map(Tok::Int)
+                .or_else(|_| i128::from_str_radix(s, radix).map(Tok::BigInt))
                 .map_err(|_| self.err(start, "bad radix integer (overflow?)"))?;
             self.pos = i;
             return Ok(Token {
-                tok: Tok::Int(v),
+                tok: v,
                 span: Span::new(start, i),
             });
         }
@@ -370,9 +373,13 @@ impl<'a> Lexer<'a> {
             }
             Tok::Float(f)
         } else {
-            s.parse::<i64>()
-                .map(Tok::Int)
-                .map_err(|_| self.err(start, "bad integer (overflow?)"))?
+            match s.parse::<i64>() {
+                Ok(v) => Tok::Int(v),
+                Err(_) => s
+                    .parse::<i128>()
+                    .map(Tok::BigInt)
+                    .map_err(|_| self.err(start, "bad integer (overflow?)"))?,
+            }
         };
         Ok(Token {
             tok,

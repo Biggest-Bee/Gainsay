@@ -121,6 +121,171 @@ fn expr_vars(e: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
+/// All aggregate call sub-expressions within `e`.
+fn agg_calls(e: &Expr, out: &mut Vec<Expr>) {
+    if let ExprKind::Call { name, args, .. } = &e.kind {
+        if is_aggregate_name(name) {
+            out.push(e.clone());
+        }
+        for a in args {
+            agg_calls(a, out);
+        }
+        return;
+    }
+    let mut tmp = Vec::new();
+    collect_child_exprs(e, &mut |c| tmp.push(c.clone()));
+    for c in tmp {
+        agg_calls(&c, out);
+    }
+}
+
+/// Maximal non-aggregate sub-expressions (vars, property accesses, indexes)
+/// occurring outside aggregate-call arguments.
+fn outer_atoms(e: &Expr, inside: bool, out: &mut Vec<Expr>) {
+    match &e.kind {
+        ExprKind::Lit(_) => {}
+        ExprKind::Var(_) | ExprKind::Prop { .. } | ExprKind::Index { .. } if !inside => {
+            out.push(e.clone());
+        }
+        ExprKind::Call { name, args, .. } => {
+            let inner = inside || is_aggregate_name(name);
+            for a in args {
+                outer_atoms(a, inner, out);
+            }
+        }
+        _ => {
+            // recurse into children with the same flag
+            let mut tmp = Vec::new();
+            collect_child_exprs(e, &mut |c| tmp.push(c.clone()));
+            for c in tmp {
+                outer_atoms(&c, inside, out);
+            }
+        }
+    }
+}
+
+fn collect_child_exprs<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+    match &e.kind {
+        ExprKind::List(xs) => {
+            for x in xs {
+                f(x);
+            }
+        }
+        ExprKind::Prop { base, .. } | ExprKind::LabelTest { expr: base, .. } => f(base),
+        ExprKind::Index { base, idx } => {
+            f(base);
+            f(idx);
+        }
+        ExprKind::Unary { expr, .. } => f(expr),
+        ExprKind::Binary { left, right, .. } => {
+            f(left);
+            f(right);
+        }
+        ExprKind::IsNull { expr, .. } => f(expr),
+        ExprKind::In { expr, list, .. } => {
+            f(expr);
+            f(list);
+        }
+        ExprKind::StrPred { expr, pattern, .. } => {
+            f(expr);
+            f(pattern);
+        }
+        ExprKind::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            if let Some(o) = operand {
+                f(o);
+            }
+            for (w, t) in whens {
+                f(w);
+                f(t);
+            }
+            if let Some(el) = else_ {
+                f(el);
+            }
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                f(a);
+            }
+        }
+        ExprKind::Lit(_) | ExprKind::Var(_) => {}
+    }
+}
+
+/// Vars occurring INSIDE aggregate-call arguments.
+fn inner_agg_vars(e: &Expr, inside: bool, out: &mut BTreeSet<String>) {
+    match &e.kind {
+        ExprKind::Lit(_) => {}
+        ExprKind::Var(v) => {
+            if inside {
+                out.insert(v.clone());
+            }
+        }
+        ExprKind::Call { name, args, .. } => {
+            let inner = inside || is_aggregate_name(name);
+            for a in args {
+                inner_agg_vars(a, inner, out);
+            }
+        }
+        _ => {
+            let mut tmp = Vec::new();
+            collect_child_exprs(e, &mut |c| tmp.push(c.clone()));
+            for c in tmp {
+                inner_agg_vars(&c, inside, out);
+            }
+        }
+    }
+}
+
+/// Root variable of a property/index access chain, if any.
+fn root_var(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Var(v) => Some(v.clone()),
+        ExprKind::Prop { base, .. } | ExprKind::Index { base, .. } => root_var(base),
+        ExprKind::LabelTest { expr, .. } => root_var(expr),
+        _ => None,
+    }
+}
+
+/// An expression containing an aggregate is ambiguous (TCK
+/// AmbiguousAggregationExpression) unless every non-aggregate atom is a
+/// grouping key: a projected column name, a non-aggregated sibling item,
+/// or a property access on a bare-variable grouping item.
+fn check_agg_grouping(
+    e: &Expr,
+    items: &[Expr],
+    proj_names: &BTreeSet<String>,
+) -> Result<(), ExecError> {
+    if !contains_aggregate(e) {
+        return Ok(());
+    }
+    let mut atoms = Vec::new();
+    outer_atoms(e, false, &mut atoms);
+    for atom in &atoms {
+        let ok = match &atom.kind {
+            ExprKind::Var(v) => proj_names.contains(v),
+            _ => {
+                items
+                    .iter()
+                    .any(|it| !contains_aggregate(it) && expr_string(it) == expr_string(atom))
+                    || root_var(atom).is_some_and(|rv| {
+                        items.iter().any(|it| {
+                            !contains_aggregate(it)
+                                && matches!(&it.kind, ExprKind::Var(v) if *v == rv)
+                        })
+                    })
+            }
+        };
+        if !ok {
+            return Err(verr("ambiguous aggregation expression"));
+        }
+    }
+    Ok(())
+}
+
 fn check_vars(e: &Expr, scope: &BTreeSet<String>, what: &str) -> Result<(), ExecError> {
     let mut vs = BTreeSet::new();
     expr_vars(e, &mut vs);
@@ -146,8 +311,19 @@ fn proj_bind_names(p: &Projection) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Rough type of a bound variable, for VariableTypeConflict checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VarKind {
+    Node,
+    Edge,
+    Path,
+    List,
+    Other,
+}
+
 fn validate(query: &Query) -> Result<(), ExecError> {
     let mut scope: BTreeSet<String> = BTreeSet::new();
+    let mut kinds: BTreeMap<String, VarKind> = BTreeMap::new();
     for clause in &query.clauses {
         match clause {
             Clause::Match(m) => {
@@ -155,12 +331,23 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                     // pass 1: bind all vars + check rel uniqueness
                     if let Some(pv) = &pat.path_var {
                         scope.insert(pv.clone());
+                        kinds.insert(pv.clone(), VarKind::Path);
                     }
                     let mut rel_vars = BTreeSet::new();
                     for part in &pat.parts {
                         match part {
                             PatternPart::Node(n) => {
                                 if let Some(v) = &n.var {
+                                    match kinds.get(v) {
+                                        None | Some(VarKind::Node) | Some(VarKind::Other) => {
+                                            kinds.insert(v.clone(), VarKind::Node);
+                                        }
+                                        Some(_) => {
+                                            return Err(verr(format!(
+                                                "variable `{v}` used as a node but bound to a different type"
+                                            )));
+                                        }
+                                    }
                                     scope.insert(v.clone());
                                 }
                             }
@@ -171,6 +358,18 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                                             "relationship `{v}` bound twice in one pattern"
                                         )));
                                     }
+                                    // `[rs*]` accepts a list of relationships
+                                    let ok = match kinds.get(v) {
+                                        None | Some(VarKind::Edge) | Some(VarKind::Other) => true,
+                                        Some(VarKind::List) => r.range.is_some(),
+                                        Some(_) => false,
+                                    };
+                                    if !ok {
+                                        return Err(verr(format!(
+                                            "variable `{v}` used as a relationship but bound to a different type"
+                                        )));
+                                    }
+                                    kinds.insert(v.clone(), VarKind::Edge);
                                     scope.insert(v.clone());
                                 }
                             }
@@ -197,6 +396,7 @@ fn validate(query: &Query) -> Result<(), ExecError> {
             Clause::Unwind(u) => {
                 check_vars(&u.expr, &scope, "UNWIND")?;
                 scope.insert(u.var.clone());
+                kinds.insert(u.var.clone(), VarKind::Other);
             }
             Clause::With(p) | Clause::Return(p) => {
                 let is_with = matches!(clause, Clause::With(_));
@@ -222,8 +422,11 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                     }
                 }
                 // projection item vars must be in scope
+                let proj_names: BTreeSet<String> =
+                    proj_bind_names(p).into_iter().flatten().collect();
                 for item in &p.items {
                     check_vars(item, &scope, "projection")?;
+                    check_agg_grouping(item, &p.items, &proj_names)?;
                 }
                 // WITH WHERE sees only projected names
                 let names: BTreeSet<String> = proj_bind_names(p).into_iter().flatten().collect();
@@ -239,31 +442,77 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                         }
                     }
                 }
-                // ORDER BY scope: projected names, vars inside projection
-                // items, and anything still bound from earlier clauses
-                // (e.g. a WITH variable not re-projected by RETURN).
+                // ORDER BY scope: WITH sees only its projected names;
+                // RETURN additionally sees pre-projection vars, except
+                // under DISTINCT where only projected columns remain.
                 let mut item_vars = BTreeSet::new();
                 for item in &p.items {
                     expr_vars(item, &mut item_vars);
                 }
-                let ob_scope: BTreeSet<String> = names
-                    .iter()
-                    .cloned()
-                    .chain(item_vars.iter().cloned())
-                    .chain(scope.iter().cloned())
-                    .collect();
+                let ob_scope: BTreeSet<String> = if is_with || p.distinct {
+                    names.iter().cloned().collect()
+                } else {
+                    names
+                        .iter()
+                        .cloned()
+                        .chain(item_vars.iter().cloned())
+                        .chain(scope.iter().cloned())
+                        .collect()
+                };
                 for o in &p.order_by {
-                    let mut vs = BTreeSet::new();
-                    expr_vars(&o.expr, &mut vs);
-                    for v in vs {
-                        if !ob_scope.contains(&v) {
-                            return Err(verr(format!("undefined variable `{v}` in ORDER BY")));
+                    if contains_aggregate(&o.expr) {
+                        // every aggregate call must match a projected item
+                        let mut calls = Vec::new();
+                        agg_calls(&o.expr, &mut calls);
+                        for c in &calls {
+                            if !p.items.iter().any(|it| expr_string(it) == expr_string(c)) {
+                                return Err(verr(if is_with {
+                                    "undefined variable in ORDER BY".to_string()
+                                } else {
+                                    "aggregation is not allowed in RETURN ORDER BY".to_string()
+                                }));
+                            }
+                        }
+                        check_agg_grouping(&o.expr, &p.items, &names)?;
+                        // vars inside aggregate args resolve against entity
+                        // vars bound before this clause.
+                        let mut inner = BTreeSet::new();
+                        inner_agg_vars(&o.expr, false, &mut inner);
+                        for v in &inner {
+                            let ok = scope.contains(v)
+                                && kinds.get(v).is_some_and(|k| {
+                                    matches!(k, VarKind::Node | VarKind::Edge | VarKind::Path)
+                                });
+                            if !ok {
+                                return Err(verr(format!("undefined variable `{v}` in ORDER BY")));
+                            }
+                        }
+                    } else {
+                        let mut vs = BTreeSet::new();
+                        expr_vars(&o.expr, &mut vs);
+                        for v in vs {
+                            if !ob_scope.contains(&v) {
+                                return Err(verr(format!("undefined variable `{v}` in ORDER BY")));
+                            }
                         }
                     }
                 }
                 // skip/limit exprs: no vars allowed beyond scope (usually consts)
                 for e in [&p.skip, &p.limit].into_iter().flatten() {
                     check_vars(e, &scope, "SKIP/LIMIT")?;
+                }
+                // downstream scope = projected names; a bare `Var` item keeps
+                // its entity kind, everything else becomes Other (or List).
+                let old_kinds = std::mem::take(&mut kinds);
+                kinds = BTreeMap::new();
+                for (item, bn) in p.items.iter().zip(proj_bind_names(p).iter()) {
+                    let Some(nm) = bn else { continue };
+                    let k = match &item.kind {
+                        ExprKind::Var(v) => old_kinds.get(v).copied().unwrap_or(VarKind::Other),
+                        ExprKind::List(_) => VarKind::List,
+                        _ => VarKind::Other,
+                    };
+                    kinds.insert(nm.clone(), k);
                 }
                 scope = names;
             }
@@ -303,13 +552,22 @@ fn exec_match(
             }
             continue;
         }
+        let mut kept = 0usize;
         for (b, _used) in states {
             if let Some(w) = &m.where_
                 && !truthy(&eval(w, &b, None, ctx)?)?
             {
                 continue;
             }
+            kept += 1;
             out.push(b);
+        }
+        // OPTIONAL MATCH: WHERE is part of the pattern - if it eliminates
+        // every match, the incoming row survives null-extended.
+        if kept == 0 && m.optional {
+            // remove the states we may have partially pushed? none were pushed
+            // since kept==0 means all were `continue`d - but `out` got none.
+            out.push(null_extend(m, &binding));
         }
     }
     Ok(out)
