@@ -64,9 +64,10 @@ pub fn infer_schema(ref_q: &Query, cand_q: &Query) -> Schema {
                 for p in &m.patterns {
                     for part in &p.parts {
                         if let PatternPart::Rel(r) = part
-                            && let Some(v) = &r.var {
-                                rel_vars.insert(v.clone());
-                            }
+                            && let Some(v) = &r.var
+                        {
+                            rel_vars.insert(v.clone());
+                        }
                     }
                 }
             }
@@ -243,9 +244,10 @@ fn infer_prop_from_expr(e: &Expr, s: &mut Schema, rel_vars: &BTreeSet<String>) {
                 for (prop_side, lit_side) in [(left, right), (right, left)] {
                     if let ExprKind::Prop { base, key } = &prop_side.kind
                         && let ExprKind::Var(v) = &base.kind
-                            && let ExprKind::Lit(lv) = &lit_side.kind {
-                                record(key, v, Some(lv));
-                            }
+                        && let ExprKind::Lit(lv) = &lit_side.kind
+                    {
+                        record(key, v, Some(lv));
+                    }
                 }
             }
         }
@@ -405,10 +407,12 @@ fn random_props(
         }
     }
     if rng.random_range(0..15u32) == 0 {
-        let pool = [Value::Int(0),
+        let pool = [
+            Value::Int(0),
             Value::Int(1),
             Value::Str("x".into()),
-            Value::Bool(true)];
+            Value::Bool(true),
+        ];
         out.insert(
             schema.decoy_prop.clone(),
             pool[rng.random_range(0..pool.len())].clone(),
@@ -554,9 +558,10 @@ fn fallback_instantiate(q: &Query, schema: &Schema, rng: &mut ChaCha8Rng) -> Gra
         var_node: &mut BTreeMap<String, NodeId>,
     ) -> NodeId {
         if let Some(v) = &np.var
-            && let Some(&id) = var_node.get(v) {
-                return id;
-            }
+            && let Some(&id) = var_node.get(v)
+        {
+            return id;
+        }
         let id = nodes.len() as NodeId;
         let mut labels: BTreeSet<String> = np.labels.iter().cloned().collect();
         if labels.is_empty() {
@@ -620,7 +625,9 @@ fn fallback_instantiate(q: &Query, schema: &Schema, rng: &mut ChaCha8Rng) -> Gra
                     break;
                 }
                 let (mut s, mut d) = (ids[i], ids[i + 1]);
-                if rp.dir == Dir::In { std::mem::swap(&mut s, &mut d) }
+                if rp.dir == Dir::In {
+                    std::mem::swap(&mut s, &mut d)
+                }
                 let ty = rp.types.first().cloned().unwrap_or_else(|| {
                     if schema.rel_types.is_empty() {
                         schema.decoy_rel.clone()

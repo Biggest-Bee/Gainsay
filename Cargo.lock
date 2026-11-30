@@ -70,6 +70,7 @@ dependencies = [
 name = "gainsay-diff"
 version = "0.1.0"
 dependencies = [
+ "gainsay-exec",
  "gainsay-graph",
  "serde",
 ]
