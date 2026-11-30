@@ -529,7 +529,7 @@ fn add_months_days(year: i64, month: u32, day: u32, months: i64, days: i64) -> (
     // Clamp day to last day of target month before adding days.
     let dim = days_in_month(y, m);
     let d0 = day.min(dim);
-    let z = Temporal::days_from_civil(y, m, d0) as i64 + days;
+    let z = Temporal::days_from_civil(y, m, d0) + days;
     let (y2, m2, d2) = Temporal::civil_from_days(z);
     (y2, m2, d2)
 }
