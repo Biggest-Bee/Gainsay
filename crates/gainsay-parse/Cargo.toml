@@ -1,0 +1,9 @@
+[package]
+name = "gainsay-parse"
+description = "Lexer, parser, AST and pretty-printer for the Gainsay Cypher subset"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

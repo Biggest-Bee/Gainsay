@@ -1,0 +1,12 @@
+[package]
+name = "gainsay-shrink"
+description = "Counterexample graph minimizer for Gainsay"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+gainsay-graph.workspace = true
+
+[lints]
+workspace = true

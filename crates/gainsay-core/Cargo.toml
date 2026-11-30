@@ -1,0 +1,21 @@
+[package]
+name = "gainsay-core"
+description = "Search loop, config and public API for Gainsay"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+gainsay-graph.workspace = true
+gainsay-parse.workspace = true
+gainsay-exec.workspace = true
+gainsay-gen.workspace = true
+gainsay-shrink.workspace = true
+gainsay-diff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

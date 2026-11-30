@@ -1,0 +1,9 @@
+[package]
+name = "gainsay-graph"
+description = "Property graph model and CREATE-script printer/parser for Gainsay"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

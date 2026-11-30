@@ -1,0 +1,18 @@
+[package]
+name = "gainsay-engines"
+description = "Optional adapters to real graph engines (Neo4j/Memgraph over Bolt) for Gainsay"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+engines = []
+
+[dependencies]
+gainsay-graph.workspace = true
+gainsay-parse.workspace = true
+
+[lints]
+workspace = true

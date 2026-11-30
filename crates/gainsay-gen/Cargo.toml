@@ -1,0 +1,15 @@
+[package]
+name = "gainsay-gen"
+description = "Schema inference and random/exhaustive graph generation for Gainsay"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+gainsay-graph.workspace = true
+gainsay-parse.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[lints]
+workspace = true
