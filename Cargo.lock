@@ -103,6 +103,10 @@ dependencies = [
 [[package]]
 name = "gainsay-graph"
 version = "0.1.0"
+dependencies = [
+ "rand",
+ "thiserror",
+]
 
 [[package]]
 name = "gainsay-parse"
