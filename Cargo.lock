@@ -44,6 +44,8 @@ name = "gainsay-cli"
 version = "0.1.0"
 dependencies = [
  "gainsay-core",
+ "gainsay-diff",
+ "gainsay-exec",
  "gainsay-gen",
  "gainsay-graph",
  "gainsay-parse",

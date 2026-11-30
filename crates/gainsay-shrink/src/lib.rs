@@ -72,9 +72,10 @@ fn pass_edges(g: &Graph, want_class: &str, pred: &StillDiffers<'_>) -> Graph {
                 .collect();
             if keep.len() != cur.edges.len()
                 && let Ok(cand) = Graph::new(cur.nodes.clone(), keep)
-                    && try_replace(&mut cur, cand, want_class, pred) {
-                        continue; // retry same index on smaller graph
-                    }
+                && try_replace(&mut cur, cand, want_class, pred)
+            {
+                continue; // retry same index on smaller graph
+            }
             i = end;
         }
         chunk /= 2;
@@ -90,9 +91,10 @@ fn pass_edges(g: &Graph, want_class: &str, pred: &StillDiffers<'_>) -> Graph {
             .map(|(_, e)| e.clone())
             .collect();
         if let Ok(cand) = Graph::new(cur.nodes.clone(), keep)
-            && try_replace(&mut cur, cand, want_class, pred) {
-                continue;
-            }
+            && try_replace(&mut cur, cand, want_class, pred)
+        {
+            continue;
+        }
         i += 1;
     }
     cur
@@ -107,9 +109,10 @@ fn pass_nodes(g: &Graph, want_class: &str, pred: &StillDiffers<'_>) -> Graph {
     let mut i = 0;
     while i < cur.nodes.len() {
         if let Ok(cand) = cur.remove_node(i as NodeId)
-            && try_replace(&mut cur, cand, want_class, pred) {
-                continue; // indices shifted; retry same i
-            }
+            && try_replace(&mut cur, cand, want_class, pred)
+        {
+            continue; // indices shifted; retry same i
+        }
         i += 1;
     }
     cur
@@ -128,9 +131,10 @@ fn pass_props(g: &Graph, want_class: &str, pred: &StillDiffers<'_>) -> Graph {
             let mut nodes = cur.nodes.clone();
             nodes[ni].props.remove(&k);
             if let Ok(cand) = Graph::new(nodes, cur.edges.clone())
-                && try_replace(&mut cur, cand, want_class, pred) {
-                    break; // restart node scan on new graph
-                }
+                && try_replace(&mut cur, cand, want_class, pred)
+            {
+                break; // restart node scan on new graph
+            }
         }
     }
     // edge props
@@ -140,9 +144,10 @@ fn pass_props(g: &Graph, want_class: &str, pred: &StillDiffers<'_>) -> Graph {
             let mut edges = cur.edges.clone();
             edges[ei].props.remove(&k);
             if let Ok(cand) = Graph::new(cur.nodes.clone(), edges)
-                && try_replace(&mut cur, cand, want_class, pred) {
-                    break;
-                }
+                && try_replace(&mut cur, cand, want_class, pred)
+            {
+                break;
+            }
         }
     }
     cur
@@ -160,9 +165,10 @@ fn pass_labels(g: &Graph, want_class: &str, pred: &StillDiffers<'_>) -> Graph {
             let mut nodes = cur.nodes.clone();
             nodes[ni].labels.remove(&l);
             if let Ok(cand) = Graph::new(nodes, cur.edges.clone())
-                && try_replace(&mut cur, cand, want_class, pred) {
-                    break;
-                }
+                && try_replace(&mut cur, cand, want_class, pred)
+            {
+                break;
+            }
         }
     }
     cur
@@ -216,14 +222,16 @@ fn pass_values(g: &Graph, want_class: &str, pred: &StillDiffers<'_>) -> Graph {
         for k in keys {
             let old = cur.nodes[ni].props[&k].clone();
             if let Some(simple) = simplify_value(&old)
-                && simple != old {
-                    let mut nodes = cur.nodes.clone();
-                    nodes[ni].props.insert(k, simple);
-                    if let Ok(cand) = Graph::new(nodes, cur.edges.clone())
-                        && try_replace(&mut cur, cand, want_class, pred) {
-                            break;
-                        }
+                && simple != old
+            {
+                let mut nodes = cur.nodes.clone();
+                nodes[ni].props.insert(k, simple);
+                if let Ok(cand) = Graph::new(nodes, cur.edges.clone())
+                    && try_replace(&mut cur, cand, want_class, pred)
+                {
+                    break;
                 }
+            }
         }
     }
     for ei in 0..cur.edges.len() {
@@ -231,14 +239,16 @@ fn pass_values(g: &Graph, want_class: &str, pred: &StillDiffers<'_>) -> Graph {
         for k in keys {
             let old = cur.edges[ei].props[&k].clone();
             if let Some(simple) = simplify_value(&old)
-                && simple != old {
-                    let mut edges = cur.edges.clone();
-                    edges[ei].props.insert(k, simple);
-                    if let Ok(cand) = Graph::new(cur.nodes.clone(), edges)
-                        && try_replace(&mut cur, cand, want_class, pred) {
-                            break;
-                        }
+                && simple != old
+            {
+                let mut edges = cur.edges.clone();
+                edges[ei].props.insert(k, simple);
+                if let Ok(cand) = Graph::new(cur.nodes.clone(), edges)
+                    && try_replace(&mut cur, cand, want_class, pred)
+                {
+                    break;
                 }
+            }
         }
     }
     cur

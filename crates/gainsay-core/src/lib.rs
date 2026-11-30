@@ -167,13 +167,23 @@ fn run_pair(ref_q: &Query, cand_q: &Query, g: &Graph, cfg: &CheckConfig) -> Pair
                 }
             }
         }
-        (Err(e), Ok(_)) | (Ok(_), Err(e)) => {
+        (Err(e), Ok(_)) => {
+            if is_skip_error(&e) {
+                PairOutcome::Skip
+            } else {
+                PairOutcome::ErrorDiff {
+                    ref_err: Some(e.to_string()),
+                    cand_err: None,
+                }
+            }
+        }
+        (Ok(_), Err(e)) => {
             if is_skip_error(&e) {
                 PairOutcome::Skip
             } else {
                 PairOutcome::ErrorDiff {
                     ref_err: None,
-                    cand_err: None,
+                    cand_err: Some(e.to_string()),
                 }
             }
         }
@@ -238,11 +248,22 @@ pub fn check(ref_src: &str, cand_src: &str, cfg: &CheckConfig) -> Verdict {
             }
             PairOutcome::Skip => skips += 1,
             PairOutcome::ErrorDiff { ref_err, cand_err } => {
-                return finish_error_diff(g, cfg.seed, u64::MAX, graphs_tried, ref_err, cand_err);
+                let (rr, cr) = exec_both(&ref_q, &cand_q, &g, cfg);
+                return finish_error_diff(
+                    g,
+                    cfg.seed,
+                    u64::MAX,
+                    graphs_tried,
+                    ref_err,
+                    cand_err,
+                    rr,
+                    cr,
+                );
             }
             PairOutcome::Diff(d) => {
                 let g = shrink_witness(&g, &d, &ref_q, &cand_q, cfg);
-                return finish_diff(g, d, cfg.seed, u64::MAX, graphs_tried);
+                let (rr, cr) = exec_both(&ref_q, &cand_q, &g, cfg);
+                return finish_diff(g, d, cfg.seed, u64::MAX, graphs_tried, rr, cr);
             }
         }
     }
@@ -297,10 +318,12 @@ pub fn check(ref_src: &str, cand_src: &str, cfg: &CheckConfig) -> Verdict {
         return match hit {
             TrialHit::Diff(d) => {
                 let g = shrink_witness(&g, &d, &ref_q, &cand_q, cfg);
-                finish_diff(g, d, cfg.seed, t, graphs_tried)
+                let (rr, cr) = exec_both(&ref_q, &cand_q, &g, cfg);
+                finish_diff(g, d, cfg.seed, t, graphs_tried, rr, cr)
             }
             TrialHit::ErrorDiff { ref_err, cand_err } => {
-                finish_error_diff(g, cfg.seed, t, graphs_tried, ref_err, cand_err)
+                let (rr, cr) = exec_both(&ref_q, &cand_q, &g, cfg);
+                finish_error_diff(g, cfg.seed, t, graphs_tried, ref_err, cand_err, rr, cr)
             }
             _ => unreachable!(),
         };
@@ -368,16 +391,35 @@ fn shrink_witness(
     gainsay_shrink::shrink_graph(g, &want, &pred)
 }
 
-fn finish_diff(g: Graph, d: Difference, seed: u64, trial: u64, graphs_tried: u64) -> Verdict {
-    // TODO(M6): shrink the witness graph here via gainsay-shrink.
+fn exec_both(
+    ref_q: &Query,
+    cand_q: &Query,
+    g: &Graph,
+    cfg: &CheckConfig,
+) -> (Option<ResultSet>, Option<ResultSet>) {
+    (
+        gainsay_exec::exec_query(ref_q, g, &cfg.exec).ok(),
+        gainsay_exec::exec_query(cand_q, g, &cfg.exec).ok(),
+    )
+}
+
+fn finish_diff(
+    g: Graph,
+    d: Difference,
+    seed: u64,
+    trial: u64,
+    graphs_tried: u64,
+    ref_result: Option<ResultSet>,
+    cand_result: Option<ResultSet>,
+) -> Verdict {
     let create_script = to_create_script(&g).unwrap_or_default();
     Verdict::Counterexample(Box::new(Counterexample {
         graph: g,
         create_script,
         class: d.class,
         detail: d.detail,
-        ref_result: None,
-        cand_result: None,
+        ref_result,
+        cand_result,
         ref_error: None,
         cand_error: None,
         seed,
@@ -393,6 +435,8 @@ fn finish_error_diff(
     graphs_tried: u64,
     ref_err: Option<String>,
     cand_err: Option<String>,
+    ref_result: Option<ResultSet>,
+    cand_result: Option<ResultSet>,
 ) -> Verdict {
     let create_script = to_create_script(&g).unwrap_or_default();
     Verdict::Counterexample(Box::new(Counterexample {
@@ -400,8 +444,8 @@ fn finish_error_diff(
         create_script,
         class: DiffClass::ErrorDiff,
         detail: "one query errored where the other did not".into(),
-        ref_result: None,
-        cand_result: None,
+        ref_result,
+        cand_result,
         ref_error: ref_err,
         cand_error: cand_err,
         seed,
@@ -438,24 +482,24 @@ pub fn to_json(v: &Verdict, cfg: &CheckConfig, elapsed_ms: u64) -> JsonVerdict {
                 graphs_tried,
             } = &**cex;
             JsonVerdict {
-            schema_version: 1,
-            verdict: "counterexample".into(),
-            class: Some(class.as_str().into()),
-            graph: Some(serde_json::json!({
-                "nodes": graph.nodes.len(),
-                "edges": graph.edges.len(),
-            })),
-            create_script: Some(create_script.clone()),
-            ref_result: ref_result.as_ref().map(result_set_json),
-            cand_result: cand_result.as_ref().map(result_set_json),
-            ref_error: ref_error.clone(),
-            cand_error: cand_error.clone(),
-            seed: Some(*seed),
-            trial: Some(*trial),
-            stats: Stats {
-                trials: *graphs_tried,
-                ..stats
-            },
+                schema_version: 1,
+                verdict: "counterexample".into(),
+                class: Some(class.as_str().into()),
+                graph: Some(serde_json::json!({
+                    "nodes": graph.nodes.len(),
+                    "edges": graph.edges.len(),
+                })),
+                create_script: Some(create_script.clone()),
+                ref_result: ref_result.as_ref().map(result_set_json),
+                cand_result: cand_result.as_ref().map(result_set_json),
+                ref_error: ref_error.clone(),
+                cand_error: cand_error.clone(),
+                seed: Some(*seed),
+                trial: Some(*trial),
+                stats: Stats {
+                    trials: *graphs_tried,
+                    ..stats
+                },
             }
         }
         Verdict::NoDifferenceFound {
@@ -559,5 +603,83 @@ fn value_json(v: &gainsay_graph::Value) -> serde_json::Value {
                 }))
                 .collect::<Vec<_>>()
         ),
+    }
+}
+
+/// Build a `gainsay_gen::Schema` from a JSON description.
+///
+/// Accepted shape:
+/// ```json
+/// {
+///   "labels": ["Person"],
+///   "rel_types": ["KNOWS"],
+///   "node_props": {"age": {"kind": "int", "pool": [1, 2, 3]}},
+///   "edge_props": {"since": {"kind": "int", "pool": [2020]}}
+/// }
+/// ```
+/// `kind` is one of int|float|string|bool|any; `pool` values are JSON
+/// literals (number/string/bool/null/array).
+pub fn schema_from_json(src: &str) -> Result<gainsay_gen::Schema, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(src).map_err(|e| format!("bad schema json: {e}"))?;
+    let mut s = gainsay_gen::Schema::default();
+    s.decoy_label = "__GainsayDecoyLabel".into();
+    s.decoy_rel = "__GAINSAY_DECOY".into();
+    s.decoy_prop = "__gainsay_decoy".into();
+    if let Some(arr) = v.get("labels").and_then(|x| x.as_array()) {
+        for l in arr.iter().filter_map(|x| x.as_str()) {
+            s.labels.insert(l.to_string());
+        }
+    }
+    if let Some(arr) = v.get("rel_types").and_then(|x| x.as_array()) {
+        for t in arr.iter().filter_map(|x| x.as_str()) {
+            s.rel_types.insert(t.to_string());
+        }
+    }
+    for (section, map) in [
+        ("node_props", &mut s.node_props),
+        ("edge_props", &mut s.edge_props),
+    ] {
+        if let Some(obj) = v.get(section).and_then(|x| x.as_object()) {
+            for (k, spec) in obj {
+                let kind = match spec.get("kind").and_then(|x| x.as_str()) {
+                    Some("int") => gainsay_gen::PropKind::Int,
+                    Some("float") => gainsay_gen::PropKind::Float,
+                    Some("string") | Some("str") => gainsay_gen::PropKind::Str,
+                    Some("bool") => gainsay_gen::PropKind::Bool,
+                    _ => gainsay_gen::PropKind::Any,
+                };
+                let mut pool = Vec::new();
+                if let Some(arr) = spec.get("pool").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        if let Some(val) = json_to_value(item) {
+                            pool.push(val);
+                        }
+                    }
+                }
+                map.insert(k.clone(), gainsay_gen::PropSchema { kind, pool });
+            }
+        }
+    }
+    Ok(s)
+}
+
+fn json_to_value(v: &serde_json::Value) -> Option<gainsay_graph::Value> {
+    use gainsay_graph::Value;
+    match v {
+        serde_json::Value::Null => Some(Value::Null),
+        serde_json::Value::Bool(b) => Some(Value::Bool(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(Value::Int(i))
+            } else {
+                n.as_f64().map(Value::Float)
+            }
+        }
+        serde_json::Value::String(s) => Some(Value::Str(s.clone())),
+        serde_json::Value::Array(xs) => {
+            Some(Value::List(xs.iter().filter_map(json_to_value).collect()))
+        }
+        _ => None,
     }
 }

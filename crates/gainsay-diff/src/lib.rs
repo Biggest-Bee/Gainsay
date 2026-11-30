@@ -57,15 +57,13 @@ pub struct Difference {
     pub cand_only: Vec<Vec<Value>>,
 }
 
-#[derive(Clone, Debug)]
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DiffConfig {
     /// Enforce column names match (default: positional only).
     pub strict_columns: bool,
     /// Optional float epsilon; None = exact.
     pub float_eps: Option<f64>,
 }
-
 
 /// Compare two successful result sets. Returns None when equal.
 pub fn diff_results(a: &ResultSet, b: &ResultSet, cfg: &DiffConfig) -> Option<Difference> {

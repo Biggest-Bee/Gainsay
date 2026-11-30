@@ -56,11 +56,7 @@ fn same_class_enforced() {
 fn simplifies_values() {
     let graph = g("CREATE (a:N {v:42, s:'hello', b:true}), (b:N)");
     let pred = |gg: &Graph| {
-        if gg
-            .nodes
-            .first()
-            .is_some_and(|n| n.props.contains_key("v"))
-        {
+        if gg.nodes.first().is_some_and(|n| n.props.contains_key("v")) {
             Some("T".to_string())
         } else {
             None
