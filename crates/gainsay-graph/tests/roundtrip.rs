@@ -79,14 +79,14 @@ fn roundtrip_50_random_graphs() {
     let mut rng = StdRng::seed_from_u64(42);
     for i in 0..50 {
         let g = rand_graph(&mut rng);
-        let script = to_create_script(&g);
+        let script = to_create_script(&g).unwrap();
         let back = parse_create_script(&script)
             .unwrap_or_else(|e| panic!("graph {i} failed to parse:\n{script}\n{e}"));
         assert_eq!(
             g,
             back,
             "round-trip mismatch on graph {i}:\n{}",
-            to_create_script(&g)
+            to_create_script(&g).unwrap()
         );
     }
 }
@@ -94,7 +94,7 @@ fn roundtrip_50_random_graphs() {
 #[test]
 fn empty_graph() {
     let g = Graph::empty();
-    assert_eq!(to_create_script(&g), "");
+    assert_eq!(to_create_script(&g).unwrap(), "");
     assert_eq!(parse_create_script("").unwrap(), Graph::empty());
     assert_eq!(parse_create_script("  \n; ;").unwrap(), Graph::empty());
 }
@@ -108,7 +108,7 @@ fn hand_written() {
     .unwrap();
     assert_eq!(g.node_count(), 2);
     assert_eq!(g.edge_count(), 2);
-    let script = to_create_script(&g);
+    let script = to_create_script(&g).unwrap();
     let g2 = parse_create_script(&script).unwrap();
     assert_eq!(g, g2);
 }
@@ -166,6 +166,6 @@ fn prop_values_roundtrip() {
     labels.insert("L".to_string());
     n.labels = labels;
     let g = Graph::new(vec![n], vec![]).unwrap();
-    let back = parse_create_script(&to_create_script(&g)).unwrap();
+    let back = parse_create_script(&to_create_script(&g).unwrap()).unwrap();
     assert_eq!(g, back);
 }

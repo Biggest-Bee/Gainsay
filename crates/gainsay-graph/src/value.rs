@@ -127,8 +127,18 @@ impl Value {
         }
     }
 
+    /// Maximum nesting depth for list literals (stack-overflow guard).
+    pub const MAX_LITERAL_DEPTH: usize = 100;
+
     /// Parse a Cypher literal (no variables, no property access).
     pub fn parse_literal(src: &str) -> Result<Value, String> {
+        Self::parse_literal_depth(src, 0)
+    }
+
+    fn parse_literal_depth(src: &str, depth: usize) -> Result<Value, String> {
+        if depth > Self::MAX_LITERAL_DEPTH {
+            return Err("literal nesting too deep".into());
+        }
         let t = src.trim();
         match t {
             "null" => Ok(Value::Null),
@@ -148,7 +158,7 @@ impl Value {
                     }
                     let mut items = Vec::new();
                     for part in split_top_level(inner, ',') {
-                        items.push(Value::parse_literal(part)?);
+                        items.push(Value::parse_literal_depth(part, depth + 1)?);
                     }
                     return Ok(Value::List(items));
                 }
@@ -169,9 +179,19 @@ pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut in_str: Option<char> = None;
+    let mut skip_escape = false;
     let mut start = 0;
     for (i, c) in s.char_indices() {
         if let Some(q) = in_str {
+            if c == '\\' {
+                // skip the escaped char so \' does not end the string
+                skip_escape = true;
+                continue;
+            }
+            if skip_escape {
+                skip_escape = false;
+                continue;
+            }
             if c == q {
                 in_str = None;
             }

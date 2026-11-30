@@ -271,26 +271,45 @@ fn remap_values_edge(
 fn remap_value(v: &Value, map: &[u32], edge_map: &[u32]) -> Value {
     match v {
         Value::List(xs) => Value::List(xs.iter().map(|x| remap_value(x, map, edge_map)).collect()),
-        Value::Node(n) => Value::Node(map[*n as usize]),
+        Value::Node(n) => {
+            let m = map.get(*n as usize).copied().unwrap_or(u32::MAX);
+            if m == u32::MAX {
+                Value::Null
+            } else {
+                Value::Node(m)
+            }
+        }
         Value::Edge(e) => {
             if edge_map.is_empty() {
                 Value::Edge(*e)
             } else {
-                Value::Edge(edge_map[*e as usize])
+                let m = edge_map.get(*e as usize).copied().unwrap_or(u32::MAX);
+                if m == u32::MAX {
+                    Value::Null
+                } else {
+                    Value::Edge(m)
+                }
             }
         }
         Value::Path(steps) => Value::Path(
             steps
                 .iter()
-                .map(|s| PathStep {
-                    edge: s.edge.map(|e| {
-                        if edge_map.is_empty() {
-                            e
-                        } else {
-                            edge_map[e as usize]
-                        }
-                    }),
-                    node: map[s.node as usize],
+                .filter_map(|s| {
+                    let node = map.get(s.node as usize).copied().unwrap_or(u32::MAX);
+                    if node == u32::MAX {
+                        return None; // drop steps that referenced removed nodes
+                    }
+                    Some(PathStep {
+                        edge: s.edge.and_then(|e| {
+                            if edge_map.is_empty() {
+                                Some(e)
+                            } else {
+                                let m = edge_map.get(e as usize).copied().unwrap_or(u32::MAX);
+                                if m == u32::MAX { None } else { Some(m) }
+                            }
+                        }),
+                        node,
+                    })
                 })
                 .collect(),
         ),

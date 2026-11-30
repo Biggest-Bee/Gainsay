@@ -14,57 +14,90 @@ use super::{Edge, Graph, GraphError, Node, NodeId};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Serialize the graph as a CREATE script.
-pub fn to_create_script(g: &Graph) -> String {
+///
+/// Fails with `GraphError::UnsupportedValue` if a property value cannot be
+/// represented as a Cypher literal (NaN, infinity, node/edge/path values) -
+/// it never silently rewrites data.
+pub fn to_create_script(g: &Graph) -> Result<String, GraphError> {
     if g.nodes.is_empty() && g.edges.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let mut parts: Vec<String> = Vec::new();
     // Emit all node patterns first (variables n0..), then all edge patterns.
     for n in &g.nodes {
-        parts.push(node_pattern(n));
+        parts.push(node_pattern(n)?);
     }
     for e in &g.edges {
-        parts.push(edge_pattern(e));
+        parts.push(edge_pattern(e)?);
     }
-    format!("CREATE {};\n", parts.join(", "))
+    Ok(format!("CREATE {};\n", parts.join(", ")))
 }
 
-fn node_pattern(n: &Node) -> String {
+/// True if `s` can be written as a bare Cypher identifier.
+fn is_plain_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Write an identifier, backtick-escaping when it is not a plain identifier.
+fn write_ident(s: &str) -> String {
+    if is_plain_ident(s) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('`');
+    for c in s.chars() {
+        match c {
+            '`' => out.push_str("\\`"),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out.push('`');
+    out
+}
+
+fn node_pattern(n: &Node) -> Result<String, GraphError> {
     let mut s = format!("n{}", n.id);
     for l in &n.labels {
         s.push(':');
-        s.push_str(l);
+        s.push_str(&write_ident(l));
     }
     if !n.props.is_empty() {
-        s.push_str(&props_literal(&n.props));
+        s.push_str(&props_literal(&n.props)?);
     }
-    format!("({s})")
+    Ok(format!("({s})"))
 }
 
-fn edge_pattern(e: &Edge) -> String {
+fn edge_pattern(e: &Edge) -> Result<String, GraphError> {
     let src = format!("n{}", e.src);
     let dst = format!("n{}", e.dst);
     let mut rel = format!("e{}", e.id);
     rel.push(':');
-    rel.push_str(&e.ty);
+    rel.push_str(&write_ident(&e.ty));
     if !e.props.is_empty() {
-        rel.push_str(&props_literal(&e.props));
+        rel.push_str(&props_literal(&e.props)?);
     }
-    format!("({src})-[{rel}]->({dst})")
+    Ok(format!("({src})-[{rel}]->({dst})"))
 }
 
-fn props_literal(props: &BTreeMap<String, super::Value>) -> String {
+fn props_literal(props: &BTreeMap<String, super::Value>) -> Result<String, GraphError> {
     let mut s = String::from(" {");
     for (i, (k, v)) in props.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(k);
+        s.push_str(&write_ident(k));
         s.push_str(": ");
-        s.push_str(&v.to_literal().unwrap_or_else(|_| "null".into()));
+        let lit = v.to_literal().map_err(GraphError::UnsupportedValue)?;
+        s.push_str(&lit);
     }
     s.push('}');
-    s
+    Ok(s)
 }
 
 // ---------- parser ----------
@@ -72,6 +105,8 @@ fn props_literal(props: &BTreeMap<String, super::Value>) -> String {
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
     Ident(String),
+    /// Backtick-quoted identifier: `my var`
+    BIdent(String),
     Str(String),
     Int(i64),
     Float(f64),
@@ -206,7 +241,8 @@ impl<'a> Lexer<'a> {
                     return Err(self.err(start, "unexpected '.'"));
                 }
             }
-            b'\'' | b'"' | b'`' => return self.lex_string(start, b),
+            b'\'' | b'"' => return self.lex_string(start, b, false),
+            b'`' => return self.lex_string(start, b, true),
             b'0'..=b'9' => return self.lex_number(start),
             _ => {
                 if b == b'_' || b.is_ascii_alphabetic() {
@@ -232,7 +268,12 @@ impl<'a> Lexer<'a> {
         Ok((tok, start))
     }
 
-    fn lex_string(&mut self, start: usize, quote: u8) -> Result<(Tok, usize), GraphError> {
+    fn lex_string(
+        &mut self,
+        start: usize,
+        quote: u8,
+        is_ident: bool,
+    ) -> Result<(Tok, usize), GraphError> {
         // Scan for the closing quote honoring backslash escapes, then slice the
         // raw source so multi-byte UTF-8 survives intact.
         let mut i = self.pos + 1;
@@ -253,7 +294,14 @@ impl<'a> Lexer<'a> {
             .map_err(|_| self.err(start, "bad utf8 in string"))?;
         let val = unquote_string(raw).map_err(|m| self.err(start, &m))?;
         self.pos = i;
-        Ok((Tok::Str(val), start))
+        Ok((
+            if is_ident {
+                Tok::BIdent(val)
+            } else {
+                Tok::Str(val)
+            },
+            start,
+        ))
     }
 
     fn lex_number(&mut self, start: usize) -> Result<(Tok, usize), GraphError> {
@@ -353,11 +401,24 @@ impl<'a> Parser<'a> {
 
     fn ident(&mut self) -> Result<String, GraphError> {
         match self.bump()? {
-            Tok::Ident(s) => Ok(s),
+            Tok::Ident(s) | Tok::BIdent(s) => Ok(s),
             t => Err(GraphError::Parse {
                 pos: self.tok_pos,
                 msg: format!("expected identifier, found {t:?}"),
             }),
+        }
+    }
+
+    /// If the current token can serve as an identifier (plain or backtick),
+    /// consume it and return its text.
+    fn take_ident(&mut self) -> Result<Option<String>, GraphError> {
+        match &self.tok {
+            Tok::Ident(s) | Tok::BIdent(s) => {
+                let s = s.clone();
+                self.bump()?;
+                Ok(Some(s))
+            }
+            _ => Ok(None),
         }
     }
 }
@@ -495,14 +556,7 @@ fn parse_node_pat(
 ) -> Result<NodeId, GraphError> {
     p.expect(&Tok::LParen)?;
     // optional var
-    let var = match &p.tok {
-        Tok::Ident(s) => {
-            let s = s.clone();
-            p.bump()?;
-            Some(s)
-        }
-        _ => None,
-    };
+    let var = p.take_ident()?;
     // labels
     let mut labels = BTreeSet::new();
     while matches!(p.tok, Tok::Colon) {
@@ -548,14 +602,7 @@ type RelParts = (Option<String>, Vec<String>, BTreeMap<String, super::Value>);
 
 /// Parse `[ var? :Type(|Type)* {props}? ]` contents (between brackets).
 fn parse_rel_body(p: &mut Parser) -> Result<RelParts, GraphError> {
-    let var = match &p.tok {
-        Tok::Ident(s) => {
-            let s = s.clone();
-            p.bump()?;
-            Some(s)
-        }
-        _ => None,
-    };
+    let var = p.take_ident()?;
     let mut types = Vec::new();
     if matches!(p.tok, Tok::Colon) {
         p.bump()?;
@@ -584,10 +631,9 @@ fn parse_props(p: &mut Parser) -> Result<BTreeMap<String, super::Value>, GraphEr
         return Ok(map);
     }
     loop {
-        // key: identifier or string
+        // key: identifier (plain or backtick) or string
         let key = match p.bump()? {
-            Tok::Ident(s) => s,
-            Tok::Str(s) => s,
+            Tok::Ident(s) | Tok::BIdent(s) | Tok::Str(s) => s,
             t => {
                 return Err(GraphError::Parse {
                     pos: p.tok_pos,
@@ -596,7 +642,7 @@ fn parse_props(p: &mut Parser) -> Result<BTreeMap<String, super::Value>, GraphEr
             }
         };
         p.expect(&Tok::Colon)?;
-        let val = parse_value(p)?;
+        let val = parse_value_d(p, 0)?;
         map.insert(key, val);
         match p.tok {
             Tok::Comma => {
@@ -617,7 +663,13 @@ fn parse_props(p: &mut Parser) -> Result<BTreeMap<String, super::Value>, GraphEr
     Ok(map)
 }
 
-fn parse_value(p: &mut Parser) -> Result<super::Value, GraphError> {
+fn parse_value_d(p: &mut Parser, depth: usize) -> Result<super::Value, GraphError> {
+    if depth > super::Value::MAX_LITERAL_DEPTH {
+        return Err(GraphError::Parse {
+            pos: p.tok_pos,
+            msg: "value nesting too deep".into(),
+        });
+    }
     // Negative numeric literals: '-' Int|Float.
     if matches!(p.tok, Tok::Dash) {
         p.bump()?;
@@ -653,7 +705,7 @@ fn parse_value(p: &mut Parser) -> Result<super::Value, GraphError> {
                 return Ok(super::Value::List(items));
             }
             loop {
-                items.push(parse_value(p)?);
+                items.push(parse_value_d(p, depth + 1)?);
                 match p.tok {
                     Tok::Comma => {
                         p.bump()?;
