@@ -15,3 +15,8 @@ pub use printer::{expr_string, print_query};
 pub fn parse(src: &str) -> Result<Query, ParseError> {
     parser::parse_query(src)
 }
+
+/// Parse a `;`-separated script of statements (no RETURN required).
+pub fn parse_script(src: &str) -> Result<Vec<Query>, ParseError> {
+    parser::parse_script(src)
+}

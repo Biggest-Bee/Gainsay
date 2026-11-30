@@ -594,6 +594,12 @@ fn value_json(v: &gainsay_graph::Value) -> serde_json::Value {
         Float(f) => serde_json::json!(f),
         Str(s) => serde_json::json!(s),
         List(xs) => serde_json::json!(xs.iter().map(value_json).collect::<Vec<_>>()),
+        Map(m) => serde_json::json!(
+            m.iter()
+                .map(|(k, v)| (k.clone(), value_json(v)))
+                .collect::<serde_json::Map<String, serde_json::Value>>()
+        ),
+        Temporal(t) => serde_json::json!({"temporal": t.display()}),
         Node(id) => serde_json::json!({"node": id}),
         Edge(id) => serde_json::json!({"edge": id}),
         Path(steps) => serde_json::json!(

@@ -118,6 +118,31 @@ pub fn infer_schema(ref_q: &Query, cand_q: &Query) -> Schema {
                 Clause::Unwind(u) => {
                     walk_expr(&u.expr, &mut |e| infer_prop_from_expr(e, &mut s, &rel_vars));
                 }
+                Clause::Create(c) => {
+                    for p in &c.patterns {
+                        infer_pattern_props(p, &mut s);
+                    }
+                }
+                Clause::Merge(c) => {
+                    for p in &c.patterns {
+                        infer_pattern_props(p, &mut s);
+                    }
+                }
+                Clause::Set(c) => {
+                    for i in &c.items {
+                        walk_expr(&i.target, &mut |e| {
+                            infer_prop_from_expr(e, &mut s, &rel_vars)
+                        });
+                        walk_expr(&i.value, &mut |e| {
+                            infer_prop_from_expr(e, &mut s, &rel_vars)
+                        });
+                    }
+                }
+                Clause::Delete(c) => {
+                    for e in &c.exprs {
+                        walk_expr(e, &mut |e| infer_prop_from_expr(e, &mut s, &rel_vars));
+                    }
+                }
             }
         }
     }
@@ -128,6 +153,30 @@ pub fn infer_schema(ref_q: &Query, cand_q: &Query) -> Schema {
         }
     }
     s
+}
+
+/// Collect labels/rel-types/inline-prop schemas from a write-clause pattern.
+fn infer_pattern_props(p: &Pattern, s: &mut Schema) {
+    for part in &p.parts {
+        match part {
+            PatternPart::Node(n) => {
+                for l in &n.labels {
+                    s.labels.insert(l.clone());
+                }
+                for (k, e) in &n.props {
+                    add_prop(&mut s.node_props, k, e);
+                }
+            }
+            PatternPart::Rel(r) => {
+                for t in &r.types {
+                    s.rel_types.insert(t.clone());
+                }
+                for (k, e) in &r.props {
+                    add_prop(&mut s.edge_props, k, e);
+                }
+            }
+        }
+    }
 }
 
 fn add_prop(map: &mut BTreeMap<String, PropSchema>, key: &str, expr: &Expr) {
@@ -161,6 +210,15 @@ fn walk_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
         ExprKind::Index { base, idx } => {
             walk_expr(base, f);
             walk_expr(idx, f);
+        }
+        ExprKind::Slice { base, lower, upper } => {
+            walk_expr(base, f);
+            if let Some(l) = lower {
+                walk_expr(l, f);
+            }
+            if let Some(u) = upper {
+                walk_expr(u, f);
+            }
         }
         ExprKind::Unary { expr, .. } => walk_expr(expr, f),
         ExprKind::Binary { left, right, .. } => {

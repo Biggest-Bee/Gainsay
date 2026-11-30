@@ -78,6 +78,47 @@ fn print_clause(c: &Clause, s: &mut String) {
             s.push_str(" AS ");
             write_ident(s, &u.var);
         }
+        Clause::Create(c) => {
+            s.push_str("CREATE ");
+            for (i, p) in c.patterns.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                print_pattern(p, s);
+            }
+        }
+        Clause::Merge(c) => {
+            s.push_str("MERGE ");
+            for (i, p) in c.patterns.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                print_pattern(p, s);
+            }
+        }
+        Clause::Set(c) => {
+            s.push_str("SET ");
+            for (i, it) in c.items.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                print_expr(&it.target, s);
+                s.push_str(if it.op == SetOp::Set { " = " } else { " += " });
+                print_expr(&it.value, s);
+            }
+        }
+        Clause::Delete(c) => {
+            if c.detach {
+                s.push_str("DETACH ");
+            }
+            s.push_str("DELETE ");
+            for (i, e) in c.exprs.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                print_expr(e, s);
+            }
+        }
     }
 }
 
@@ -239,6 +280,8 @@ fn is_atomic(k: &ExprKind) -> bool {
             | ExprKind::PatternComp { .. }
             | ExprKind::Quantifier { .. }
             | ExprKind::PatternPred { .. }
+            | ExprKind::Param(_)
+            | ExprKind::Map(_)
             | ExprKind::Var(_)
             | ExprKind::Call { .. }
             | ExprKind::LabelTest { .. }
@@ -272,7 +315,9 @@ fn print_base(e: &Expr, s: &mut String) {
         | ExprKind::ListComp { .. }
         | ExprKind::PatternComp { .. }
         | ExprKind::Quantifier { .. }
-        | ExprKind::PatternPred { .. } => print_expr(e, s),
+        | ExprKind::PatternPred { .. }
+        | ExprKind::Param(_)
+        | ExprKind::Map(_) => print_expr(e, s),
         _ => {
             s.push('(');
             print_expr(e, s);
@@ -290,6 +335,7 @@ pub fn expr_string(e: &Expr) -> String {
 
 fn print_expr(e: &Expr, s: &mut String) {
     match &e.kind {
+        ExprKind::Star => s.push('*'),
         ExprKind::Lit(v) => {
             s.push_str(&v.to_literal().unwrap_or_else(|_| "null".into()));
         }
@@ -313,6 +359,18 @@ fn print_expr(e: &Expr, s: &mut String) {
             print_base(base, s);
             s.push('[');
             print_expr(idx, s);
+            s.push(']');
+        }
+        ExprKind::Slice { base, lower, upper } => {
+            print_base(base, s);
+            s.push('[');
+            if let Some(l) = lower {
+                print_expr(l, s);
+            }
+            s.push_str("..");
+            if let Some(u) = upper {
+                print_expr(u, s);
+            }
             s.push(']');
         }
         ExprKind::LabelTest { expr, labels } => {
@@ -347,6 +405,7 @@ fn print_expr(e: &Expr, s: &mut String) {
                 BinOp::And => "AND",
                 BinOp::Or => "OR",
                 BinOp::Xor => "XOR",
+                BinOp::Pow => "^",
             });
             s.push(' ');
             print_child(right, s);
@@ -480,6 +539,22 @@ fn print_expr(e: &Expr, s: &mut String) {
         }
         ExprKind::PatternPred { pattern } => {
             print_pattern(pattern, s);
+        }
+        ExprKind::Param(name) => {
+            s.push('$');
+            write_ident(s, name);
+        }
+        ExprKind::Map(entries) => {
+            s.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                write_ident(s, k);
+                s.push_str(": ");
+                print_expr(v, s);
+            }
+            s.push('}');
         }
     }
 }

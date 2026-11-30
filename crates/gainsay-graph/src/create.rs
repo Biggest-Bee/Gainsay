@@ -24,11 +24,20 @@ pub fn to_create_script(g: &Graph) -> Result<String, GraphError> {
     }
     let mut parts: Vec<String> = Vec::new();
     // Emit all node patterns first (variables n0..), then all edge patterns.
+    // Tombstoned (query-time deleted) entities are omitted; ids stay dense so
+    // emitted variable names remain consistent.
     for n in &g.nodes {
-        parts.push(node_pattern(n)?);
+        if !g.is_node_deleted(n.id) {
+            parts.push(node_pattern(n)?);
+        }
     }
     for e in &g.edges {
-        parts.push(edge_pattern(e)?);
+        if !g.is_edge_deleted(e.id) {
+            parts.push(edge_pattern(e)?);
+        }
+    }
+    if parts.is_empty() {
+        return Ok(String::new());
     }
     Ok(format!("CREATE {};\n", parts.join(", ")))
 }
@@ -86,8 +95,14 @@ fn edge_pattern(e: &Edge) -> Result<String, GraphError> {
 }
 
 fn props_literal(props: &BTreeMap<String, super::Value>) -> Result<String, GraphError> {
+    // Neo4j cannot store null property values; skip them so the emitted
+    // script round-trips through parse_create_script (which drops them).
+    let live: Vec<(&String, &super::Value)> = props.iter().filter(|(_, v)| !v.is_null()).collect();
+    if live.is_empty() {
+        return Ok(String::new());
+    }
     let mut s = String::from(" {");
-    for (i, (k, v)) in props.iter().enumerate() {
+    for (i, (k, v)) in live.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
         }
@@ -643,7 +658,10 @@ fn parse_props(p: &mut Parser) -> Result<BTreeMap<String, super::Value>, GraphEr
         };
         p.expect(&Tok::Colon)?;
         let val = parse_value_d(p, 0)?;
-        map.insert(key, val);
+        // Neo4j semantics: a null property value removes/never stores the key
+        if !val.is_null() {
+            map.insert(key, val);
+        }
         match p.tok {
             Tok::Comma => {
                 p.bump()?;

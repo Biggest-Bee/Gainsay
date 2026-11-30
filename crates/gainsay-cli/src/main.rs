@@ -256,6 +256,14 @@ fn value_str(v: &Value) -> String {
             "[{}]",
             xs.iter().map(value_str).collect::<Vec<_>>().join(", ")
         ),
+        Value::Map(m) => format!(
+            "{{{}}}",
+            m.iter()
+                .map(|(k, v)| format!("{k}: {}", value_str(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Temporal(t) => format!("'{}'", t.display()),
         Value::Node(id) => format!("node#{id}"),
         Value::Edge(id) => format!("rel#{id}"),
         Value::Path(_) => "path".into(),

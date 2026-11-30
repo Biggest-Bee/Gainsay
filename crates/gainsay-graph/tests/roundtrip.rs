@@ -40,10 +40,12 @@ fn rand_graph(rng: &mut StdRng) -> Graph {
                 .insert(labels.choose(&mut *rng).unwrap().to_string());
         }
         for _ in 0..rng.random_range(0..=3) {
-            node.props.insert(
-                keys.choose(&mut *rng).unwrap().to_string(),
-                rand_value(rng, 0),
-            );
+            let v = rand_value(rng, 0);
+            // Neo4j cannot store a bare null property value
+            if !v.is_null() {
+                node.props
+                    .insert(keys.choose(&mut *rng).unwrap().to_string(), v);
+            }
         }
         nodes.push(node);
     }
@@ -61,10 +63,11 @@ fn rand_graph(rng: &mut StdRng) -> Graph {
                 *etypes.choose(&mut *rng).unwrap(),
             );
             for _ in 0..rng.random_range(0..=2) {
-                e.props.insert(
-                    keys.choose(&mut *rng).unwrap().to_string(),
-                    rand_value(rng, 0),
-                );
+                let v = rand_value(rng, 0);
+                if !v.is_null() {
+                    e.props
+                        .insert(keys.choose(&mut *rng).unwrap().to_string(), v);
+                }
             }
             edges.push(e);
         }
@@ -155,10 +158,11 @@ fn prop_values_roundtrip() {
     props.insert("f2".to_string(), Value::Float(2.0));
     props.insert("s".to_string(), Value::Str("it's".into()));
     props.insert("b".to_string(), Value::Bool(true));
-    props.insert("z".to_string(), Value::Null);
+    // Neo4j cannot store a bare null property; null is still legal inside
+    // lists, so exercise it there instead.
     props.insert(
         "l".to_string(),
-        Value::List(vec![Value::Int(1), Value::Str("x".into())]),
+        Value::List(vec![Value::Int(1), Value::Str("x".into()), Value::Null]),
     );
     let mut n = Node::new(0);
     n.props = props;

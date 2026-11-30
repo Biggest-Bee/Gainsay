@@ -31,6 +31,8 @@ impl Expr {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
     Lit(Value),
+    /// `*` in RETURN/WITH: expands to all in-scope variables.
+    Star,
     List(Vec<Expr>),
     Var(String),
     Prop {
@@ -40,6 +42,12 @@ pub enum ExprKind {
     Index {
         base: Box<Expr>,
         idx: Box<Expr>,
+    },
+    /// List slice `base[lower..upper]`; None bound = unbounded.
+    Slice {
+        base: Box<Expr>,
+        lower: Option<Box<Expr>>,
+        upper: Option<Box<Expr>>,
     },
     /// Node label predicate: `expr:Label` (openCypher label test expression).
     LabelTest {
@@ -106,6 +114,10 @@ pub enum ExprKind {
     PatternPred {
         pattern: Box<Pattern>,
     },
+    /// `$name` / `$1` parameter reference.
+    Param(String),
+    /// `{key: expr, ...}` map literal.
+    Map(Vec<(String, Expr)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +150,7 @@ pub enum BinOp {
     And,
     Or,
     Xor,
+    Pow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +163,16 @@ pub enum StrPredOp {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub clauses: Vec<Clause>,
+    /// `UNION` / `UNION ALL` continuations; each is a full sub-query.
+    pub unions: Vec<UnionPart>,
     pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnionPart {
+    /// true for UNION ALL (no dedup), false for UNION (distinct).
+    pub all: bool,
+    pub query: Box<Query>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,6 +181,10 @@ pub enum Clause {
     With(Projection),
     Return(Projection),
     Unwind(UnwindClause),
+    Create(CreateClause),
+    Merge(MergeClause),
+    Set(SetClause),
+    Delete(DeleteClause),
 }
 
 impl Clause {
@@ -167,6 +193,10 @@ impl Clause {
             Clause::Match(c) => c.span,
             Clause::With(p) | Clause::Return(p) => p.span,
             Clause::Unwind(u) => u.span,
+            Clause::Create(c) => c.span,
+            Clause::Merge(c) => c.span,
+            Clause::Set(c) => c.span,
+            Clause::Delete(c) => c.span,
         }
     }
 }
@@ -244,5 +274,52 @@ pub struct OrderItem {
 pub struct UnwindClause {
     pub expr: Expr,
     pub var: String,
+    pub span: Span,
+}
+
+/// `CREATE pattern [, pattern]*`
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateClause {
+    pub patterns: Vec<Pattern>,
+    pub span: Span,
+}
+
+/// `MERGE pattern [, pattern]*`
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeClause {
+    pub patterns: Vec<Pattern>,
+    pub span: Span,
+}
+
+/// `SET item [, item]*`
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetClause {
+    pub items: Vec<SetItem>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetItem {
+    /// LHS: `ExprKind::Var` (replace/merge whole property map) or
+    /// `ExprKind::Prop { base: Var, key }` (single property).
+    pub target: Expr,
+    pub op: SetOp,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOp {
+    /// `=`
+    Set,
+    /// `+=`
+    AddEq,
+}
+
+/// `[DETACH] DELETE expr [, expr]*`
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeleteClause {
+    pub detach: bool,
+    pub exprs: Vec<Expr>,
     pub span: Span,
 }

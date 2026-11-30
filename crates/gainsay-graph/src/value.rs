@@ -1,5 +1,7 @@
+use super::temporal::Temporal;
 use super::{EdgeId, NodeId, PathStep};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 /// A Cypher value. `Float` NaN is treated as equal to NaN and greater than all
 /// other floats for ordering purposes (total order, no panics).
@@ -11,6 +13,8 @@ pub enum Value {
     Float(f64),
     Str(String),
     List(Vec<Value>),
+    Map(BTreeMap<String, Value>),
+    Temporal(Temporal),
     Node(NodeId),
     Edge(EdgeId),
     Path(Vec<PathStep>),
@@ -25,6 +29,8 @@ impl PartialEq for Value {
             (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::List(a), Value::List(b)) => a == b,
+            (Value::Map(a), Value::Map(b)) => a == b,
+            (Value::Temporal(a), Value::Temporal(b)) => a == b,
             (Value::Node(a), Value::Node(b)) => a == b,
             (Value::Edge(a), Value::Edge(b)) => a == b,
             (Value::Path(a), Value::Path(b)) => a == b,
@@ -48,6 +54,8 @@ impl Ord for Value {
                 Value::Float(_) => 3,
                 Value::Str(_) => 4,
                 Value::List(_) => 5,
+                Value::Map(_) => 9,
+                Value::Temporal(_) => 10,
                 Value::Node(_) => 6,
                 Value::Edge(_) => 7,
                 Value::Path(_) => 8,
@@ -60,6 +68,26 @@ impl Ord for Value {
                 (Value::Float(a), Value::Float(b)) => cmp_f64(*a, *b),
                 (Value::Str(a), Value::Str(b)) => a.cmp(b),
                 (Value::List(a), Value::List(b)) => a.cmp(b),
+                (Value::Map(a), Value::Map(b)) => {
+                    // BTreeMap iterates in key order: lexicographic on
+                    // (key, value) pairs.
+                    let mut ai = a.iter();
+                    let mut bi = b.iter();
+                    loop {
+                        match (ai.next(), bi.next()) {
+                            (None, None) => break Ordering::Equal,
+                            (None, Some(_)) => break Ordering::Less,
+                            (Some(_), None) => break Ordering::Greater,
+                            (Some((ak, av)), Some((bk, bv))) => {
+                                match ak.cmp(bk).then_with(|| av.cmp(bv)) {
+                                    Ordering::Equal => {}
+                                    o => break o,
+                                }
+                            }
+                        }
+                    }
+                }
+                (Value::Temporal(a), Value::Temporal(b)) => a.cmp(b),
                 (Value::Node(a), Value::Node(b)) => a.cmp(b),
                 (Value::Edge(a), Value::Edge(b)) => a.cmp(b),
                 (Value::Path(a), Value::Path(b)) => a.cmp(b),
@@ -123,6 +151,20 @@ impl Value {
                 out.push(']');
                 Ok(out)
             }
+            Value::Map(m) => {
+                let mut out = String::from("{");
+                for (i, (k, v)) in m.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&map_key_literal(k));
+                    out.push_str(": ");
+                    out.push_str(&v.to_literal()?);
+                }
+                out.push('}');
+                Ok(out)
+            }
+            Value::Temporal(t) => Ok(t.to_cypher()),
             other => Err(format!("{other:?} is not a literal")),
         }
     }
@@ -161,6 +203,22 @@ impl Value {
                         items.push(Value::parse_literal_depth(part, depth + 1)?);
                     }
                     return Ok(Value::List(items));
+                }
+                if t.starts_with('{') {
+                    let inner = t
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .ok_or("unterminated map")?;
+                    let mut map = BTreeMap::new();
+                    if inner.trim().is_empty() {
+                        return Ok(Value::Map(map));
+                    }
+                    for part in split_top_level(inner, ',') {
+                        let (k, v) = part.split_once(':').ok_or("map entry missing ':'")?;
+                        let key = unquote_key(k.trim())?;
+                        map.insert(key, Value::parse_literal_depth(v, depth + 1)?);
+                    }
+                    return Ok(Value::Map(map));
                 }
                 if let Ok(i) = t.parse::<i64>() {
                     return Ok(Value::Int(i));
@@ -210,6 +268,34 @@ pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     }
     out.push(&s[start..]);
     out
+}
+
+/// Map keys print as plain identifiers when possible, else quoted.
+fn map_key_literal(k: &str) -> String {
+    let ident_ok = {
+        let mut chars = k.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
+            _ => false,
+        }
+    };
+    if ident_ok {
+        k.to_string()
+    } else {
+        quote_string(k)
+    }
+}
+
+/// Accept `key`, `'key'`, `"key"` or `` `key` `` as a map key.
+fn unquote_key(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    if t.starts_with('\'') || t.starts_with('"') || t.starts_with('`') {
+        unquote_string(t)
+    } else {
+        Ok(t.to_string())
+    }
 }
 
 pub fn quote_string(s: &str) -> String {

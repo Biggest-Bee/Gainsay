@@ -145,17 +145,10 @@ fn precedence_checks() {
 #[test]
 fn unsupported_features() {
     for q in [
-        "CREATE (n) RETURN n",
-        "MATCH (n) SET n.x = 1 RETURN n",
         "CALL db.labels() YIELD label RETURN label",
         "MATCH (n) RETURN n.name =~ 'A.*'",
-        "MATCH (n) RETURN $param",
         "MATCH (n) RETURN exists(n.name)",
         "MATCH (n) RETURN randomUUID()",
-        "MATCH (n) RETURN *",
-        "MATCH (n) DELETE n",
-        "MATCH (n) MERGE (m) RETURN n",
-        "MATCH (n) RETURN n.a ^ 2",
     ] {
         let e = parse(q).unwrap_err();
         assert!(e.is_unsupported(), "{q} should be Unsupported, got {e}");

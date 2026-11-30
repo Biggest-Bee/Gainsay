@@ -27,6 +27,8 @@ pub struct Ctx<'a> {
     pub cfg: &'a ExecConfig,
     pub deadline: Instant,
     pub steps: u64,
+    /// xorshift64* state for rand(); fixed seed keeps runs reproducible.
+    pub rng: u64,
 }
 
 impl<'a> Ctx<'a> {
@@ -36,7 +38,24 @@ impl<'a> Ctx<'a> {
             cfg,
             deadline: Instant::now() + cfg.timeout,
             steps: 0,
+            rng: 0x9E37_79B9_7F4A_7C15,
         }
+    }
+
+    /// next pseudo-random u64 in (0, 2^64)
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// rand() in [0, 1)
+    fn rand_f64(&mut self) -> f64 {
+        // 53 bits of mantissa precision
+        (self.next_rand() >> 11) as f64 / (1u64 << 53) as f64
     }
 
     /// Count one step; check budget and (periodically) the deadline.
@@ -100,6 +119,15 @@ pub fn type_name(v: &Value) -> &'static str {
         Value::Int(_) | Value::Float(_) => "number",
         Value::Str(_) => "string",
         Value::List(_) => "list",
+        Value::Map(_) => "map",
+        Value::Temporal(t) => match t {
+            gainsay_graph::Temporal::Date { .. } => "date",
+            gainsay_graph::Temporal::Time { .. } => "time",
+            gainsay_graph::Temporal::LocalTime { .. } => "local time",
+            gainsay_graph::Temporal::LocalDateTime { .. } => "local datetime",
+            gainsay_graph::Temporal::DateTime { .. } => "datetime",
+            gainsay_graph::Temporal::Duration { .. } => "duration",
+        },
         Value::Node(_) => "node",
         Value::Edge(_) => "relationship",
         Value::Path(_) => "path",
@@ -136,6 +164,25 @@ pub fn eq3(a: &Value, b: &Value) -> Result<Option<bool>, EvalError> {
             }
             return Ok(Some(true));
         }
+        (Map(x), Map(y)) => {
+            // key sets must match exactly (null values don't hide extra keys)
+            if x.len() != y.len() || x.keys().ne(y.keys()) {
+                return Ok(Some(false));
+            }
+            let mut saw_null = false;
+            for (k, xv) in x {
+                match eq3(xv, &y[k])? {
+                    Some(true) => {}
+                    Some(false) => return Ok(Some(false)),
+                    None => saw_null = true,
+                }
+            }
+            if saw_null {
+                return Ok(None);
+            }
+            return Ok(Some(true));
+        }
+        (Temporal(x), Temporal(y)) => x == y,
         (Node(x), Node(y)) => x == y,
         (Edge(x), Edge(y)) => x == y,
         (Path(x), Path(y)) => x == y,
@@ -160,14 +207,16 @@ pub fn cypher_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     use std::cmp::Ordering::*;
     fn rank(v: &Value) -> u8 {
         match v {
-            Value::Node(_) => 0,
-            Value::Edge(_) => 1,
-            Value::List(_) => 2,
-            Value::Path(_) => 3,
-            Value::Str(_) => 4,
-            Value::Bool(_) => 5,
-            Value::Int(_) | Value::Float(_) => 6,
-            Value::Null => 7,
+            Value::Map(_) => 0,
+            Value::Node(_) => 1,
+            Value::Edge(_) => 2,
+            Value::List(_) => 3,
+            Value::Path(_) => 4,
+            Value::Str(_) => 5,
+            Value::Bool(_) => 6,
+            Value::Int(_) | Value::Float(_) => 7,
+            Value::Temporal(_) => 8,
+            Value::Null => 9,
         }
     }
     match rank(a).cmp(&rank(b)) {
@@ -187,9 +236,19 @@ pub fn cypher_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
                 }
                 x.len().cmp(&y.len())
             }
+            (Value::Temporal(x), Value::Temporal(y)) => x.cmp(y),
             (Value::Node(x), Value::Node(y)) => x.cmp(y),
             (Value::Edge(x), Value::Edge(y)) => x.cmp(y),
             (Value::Path(x), Value::Path(y)) => x.cmp(y),
+            (Value::Map(x), Value::Map(y)) => {
+                for ((ak, av), (bk, bv)) in x.iter().zip(y.iter()) {
+                    let o = ak.cmp(bk).then_with(|| cypher_cmp(av, bv));
+                    if o != Equal {
+                        return o;
+                    }
+                }
+                x.len().cmp(&y.len())
+            }
             _ => Equal,
         },
         o => o,
@@ -237,6 +296,7 @@ fn ord3(a: &Value, b: &Value) -> Result<Option<std::cmp::Ordering>, EvalError> {
         (Node(x), Node(y)) => x.cmp(y),
         (Edge(x), Edge(y)) => x.cmp(y),
         (Path(x), Path(y)) => x.cmp(y),
+        (Temporal(x), Temporal(y)) if same_temporal_kind(x, y) => x.cmp(y),
         // different types: NULL, not an error (TCK Comparison2)
         _ => return Ok(None),
     };
@@ -244,6 +304,19 @@ fn ord3(a: &Value, b: &Value) -> Result<Option<std::cmp::Ordering>, EvalError> {
 }
 
 /// Kleene AND/OR/XOR/NOT over Option<bool> (None = NULL).
+fn same_temporal_kind(a: &gainsay_graph::Temporal, b: &gainsay_graph::Temporal) -> bool {
+    use gainsay_graph::Temporal::*;
+    matches!(
+        (a, b),
+        (Date { .. }, Date { .. })
+            | (Time { .. }, Time { .. })
+            | (LocalTime { .. }, LocalTime { .. })
+            | (LocalDateTime { .. }, LocalDateTime { .. })
+            | (DateTime { .. }, DateTime { .. })
+            | (Duration { .. }, Duration { .. })
+    )
+}
+
 fn kleene_and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     match (a, b) {
         (Some(false), _) | (_, Some(false)) => Some(false),
@@ -279,7 +352,88 @@ fn bool3(v: &Value, what: &str) -> Result<Option<bool>, EvalError> {
 }
 
 /// Aggregate function names (lowercase).
-const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max", "collect"];
+const AGGREGATES: &[&str] = &[
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "collect",
+    "percentilecont",
+    "percentiledisc",
+    "stdev",
+    "stdevp",
+];
+
+/// Volatile functions whose results may differ per call - banned inside
+/// aggregate arguments (TCK NonConstantExpression).
+pub fn contains_volatile(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { name, args, .. } => {
+            let l = name.to_ascii_lowercase();
+            if matches!(l.as_str(), "rand" | "randomuuid") {
+                return true;
+            }
+            args.iter().any(contains_volatile)
+        }
+        ExprKind::List(xs) => xs.iter().any(contains_volatile),
+        ExprKind::Map(entries) => entries.iter().any(|(_, v)| contains_volatile(v)),
+        ExprKind::Prop { base, .. } => contains_volatile(base),
+        ExprKind::Index { base, idx } => contains_volatile(base) || contains_volatile(idx),
+        ExprKind::Slice { base, lower, upper } => {
+            contains_volatile(base)
+                || lower.as_deref().map(contains_volatile).unwrap_or(false)
+                || upper.as_deref().map(contains_volatile).unwrap_or(false)
+        }
+        ExprKind::Unary { expr, .. } => contains_volatile(expr),
+        ExprKind::Binary { left, right, .. } => contains_volatile(left) || contains_volatile(right),
+        ExprKind::IsNull { expr, .. } => contains_volatile(expr),
+        ExprKind::In { expr, list, .. } => contains_volatile(expr) || contains_volatile(list),
+        ExprKind::StrPred { expr, pattern, .. } => {
+            contains_volatile(expr) || contains_volatile(pattern)
+        }
+        ExprKind::LabelTest { expr, .. } => contains_volatile(expr),
+        ExprKind::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            operand.as_deref().map(contains_volatile).unwrap_or(false)
+                || whens
+                    .iter()
+                    .any(|(w, t)| contains_volatile(w) || contains_volatile(t))
+                || else_.as_deref().map(contains_volatile).unwrap_or(false)
+        }
+        ExprKind::ListComp {
+            list, filter, body, ..
+        } => {
+            contains_volatile(list)
+                || filter.as_deref().map(contains_volatile).unwrap_or(false)
+                || body.as_deref().map(contains_volatile).unwrap_or(false)
+        }
+        ExprKind::PatternComp { pattern, body } => {
+            let pat_has = pattern.parts.iter().any(|p| match p {
+                gainsay_parse::PatternPart::Node(n) => {
+                    n.props.iter().any(|(_, e)| contains_volatile(e))
+                }
+                gainsay_parse::PatternPart::Rel(r) => {
+                    r.props.iter().any(|(_, e)| contains_volatile(e))
+                }
+            });
+            pat_has || contains_volatile(body)
+        }
+        ExprKind::Quantifier { list, filter, .. } => {
+            contains_volatile(list) || filter.as_deref().map(contains_volatile).unwrap_or(false)
+        }
+        ExprKind::PatternPred { pattern } => pattern.parts.iter().any(|p| match p {
+            gainsay_parse::PatternPart::Node(n) => {
+                n.props.iter().any(|(_, e)| contains_volatile(e))
+            }
+            gainsay_parse::PatternPart::Rel(r) => r.props.iter().any(|(_, e)| contains_volatile(e)),
+        }),
+        _ => false,
+    }
+}
 
 pub fn is_aggregate_name(name: &str) -> bool {
     AGGREGATES.contains(&name.to_ascii_lowercase().as_str())
@@ -292,8 +446,14 @@ pub fn contains_aggregate(e: &Expr) -> bool {
             is_aggregate_name(name) || args.iter().any(contains_aggregate)
         }
         ExprKind::List(xs) => xs.iter().any(contains_aggregate),
+        ExprKind::Map(entries) => entries.iter().any(|(_, v)| contains_aggregate(v)),
         ExprKind::Prop { base, .. } => contains_aggregate(base),
         ExprKind::Index { base, idx } => contains_aggregate(base) || contains_aggregate(idx),
+        ExprKind::Slice { base, lower, upper } => {
+            contains_aggregate(base)
+                || lower.as_deref().map(contains_aggregate).unwrap_or(false)
+                || upper.as_deref().map(contains_aggregate).unwrap_or(false)
+        }
         ExprKind::Unary { expr, .. } => contains_aggregate(expr),
         ExprKind::Binary { left, right, .. } => {
             contains_aggregate(left) || contains_aggregate(right)
@@ -357,6 +517,9 @@ pub fn eval(
 ) -> Result<Value, EvalError> {
     ctx.tick()?;
     match &e.kind {
+        ExprKind::Star => Err(EvalError::Other(
+            "`*` projection must be expanded before evaluation".into(),
+        )),
         ExprKind::Lit(v) => Ok(v.clone()),
         ExprKind::List(items) => {
             let mut out = Vec::with_capacity(items.len());
@@ -365,10 +528,23 @@ pub fn eval(
             }
             Ok(Value::List(out))
         }
+        ExprKind::Map(entries) => {
+            let mut map = std::collections::BTreeMap::new();
+            for (k, v) in entries {
+                map.insert(k.clone(), eval(v, env, group, ctx)?);
+            }
+            Ok(Value::Map(map))
+        }
         ExprKind::Var(name) => env
             .get(name)
             .cloned()
             .ok_or_else(|| EvalError::UnboundVar(name.clone())),
+        ExprKind::Param(name) => ctx
+            .cfg
+            .params
+            .get(name)
+            .cloned()
+            .ok_or_else(|| EvalError::UnboundVar(format!("${name}"))),
         ExprKind::Prop { base, key } => {
             let b = eval(base, env, group, ctx)?;
             prop_access(&b, key, ctx.graph)
@@ -381,6 +557,53 @@ pub fn eval(
             let b = eval(base, env, group, ctx)?;
             let i = eval(idx, env, group, ctx)?;
             index_access(&b, &i, ctx.graph)
+        }
+        ExprKind::Slice { base, lower, upper } => {
+            let b = eval(base, env, group, ctx)?;
+            let lo = match lower {
+                Some(e) => eval(e, env, group, ctx)?,
+                None => Value::Null,
+            };
+            let hi = match upper {
+                Some(e) => eval(e, env, group, ctx)?,
+                None => Value::Null,
+            };
+            // an explicitly-null bound yields null; a missing bound is unbounded
+            let explicit_null =
+                (lower.is_some() && lo.is_null()) || (upper.is_some() && hi.is_null());
+            if explicit_null {
+                return Ok(Value::Null);
+            }
+            match b {
+                Value::Null => Ok(Value::Null),
+                Value::List(xs) => {
+                    let n = xs.len() as i64;
+                    let norm = |v: &Value| -> Result<i64, EvalError> {
+                        match v {
+                            Value::Null => Ok(0), // missing bound handled above
+                            Value::Int(i) => {
+                                let i = if *i < 0 { n + *i } else { *i };
+                                Ok(i.clamp(0, n))
+                            }
+                            other => Err(EvalError::Type(format!(
+                                "list slice bounds must be integers, got {}",
+                                type_name(other)
+                            ))),
+                        }
+                    };
+                    let lo_i = if lower.is_some() { norm(&lo)? } else { 0 };
+                    let hi_i = if upper.is_some() { norm(&hi)? } else { n };
+                    if hi_i <= lo_i {
+                        Ok(Value::List(Vec::new()))
+                    } else {
+                        Ok(Value::List(xs[lo_i as usize..hi_i as usize].to_vec()))
+                    }
+                }
+                other => Err(EvalError::Type(format!(
+                    "cannot slice {}",
+                    type_name(&other)
+                ))),
+            }
         }
         ExprKind::Unary { op, expr } => {
             let v = eval(expr, env, group, ctx)?;
@@ -415,7 +638,7 @@ pub fn eval(
                     )));
                 }
             };
-            let mut saw_null = needle.is_null();
+            let mut saw_null = false;
             for item in &items {
                 match eq3(&needle, item)? {
                     Some(true) => {
@@ -604,17 +827,42 @@ pub fn eval(
     }
 }
 
+/// Accessing properties/labels of an entity deleted earlier in the same
+/// query is a runtime error (TCK DeletedEntityAccess). `type()`/`id()` on
+/// tombstones remain legal.
+fn check_live(v: &Value, graph: &Graph) -> Result<(), EvalError> {
+    let deleted = match v {
+        Value::Node(id) => graph.is_node_deleted(*id),
+        Value::Edge(id) => graph.is_edge_deleted(*id),
+        _ => false,
+    };
+    if deleted {
+        return Err(EvalError::Other(format!(
+            "EntityNotFound: {} has been deleted",
+            type_name(v)
+        )));
+    }
+    Ok(())
+}
+
 fn prop_access(base: &Value, key: &str, graph: &Graph) -> Result<Value, EvalError> {
     match base {
         Value::Null => Ok(Value::Null),
-        Value::Node(id) => Ok(graph
-            .node(*id)
-            .and_then(|n| n.props.get(key).cloned())
-            .unwrap_or(Value::Null)),
-        Value::Edge(id) => Ok(graph
-            .edge(*id)
-            .and_then(|e| e.props.get(key).cloned())
-            .unwrap_or(Value::Null)),
+        Value::Node(id) => {
+            check_live(base, graph)?;
+            Ok(graph
+                .node(*id)
+                .and_then(|n| n.props.get(key).cloned())
+                .unwrap_or(Value::Null))
+        }
+        Value::Edge(id) => {
+            check_live(base, graph)?;
+            Ok(graph
+                .edge(*id)
+                .and_then(|e| e.props.get(key).cloned())
+                .unwrap_or(Value::Null))
+        }
+        Value::Map(m) => Ok(m.get(key).cloned().unwrap_or(Value::Null)),
         other => Err(EvalError::Type(format!(
             "cannot access property `{key}` on {}",
             type_name(other)
@@ -628,8 +876,14 @@ fn label_test(v: &Value, labels: &[String], graph: &Graph) -> Result<Value, Eval
     match v {
         Value::Null => Ok(Value::Null),
         Value::Node(id) => {
+            check_live(v, graph)?;
             let node = graph.node(*id);
             let ok = node.is_some_and(|n| labels.iter().all(|l| n.labels.contains(l)));
+            Ok(Value::Bool(ok))
+        }
+        // `:Label` on a relationship tests its type (TCK Graph5).
+        Value::Edge(id) => {
+            let ok = graph.edge(*id).is_some_and(|e| labels.contains(&e.ty));
             Ok(Value::Bool(ok))
         }
         other => Err(EvalError::Type(format!(
@@ -641,9 +895,9 @@ fn label_test(v: &Value, labels: &[String], graph: &Graph) -> Result<Value, Eval
 
 fn index_access(base: &Value, idx: &Value, graph: &Graph) -> Result<Value, EvalError> {
     match (base, idx) {
-        (Value::Node(_), Value::Str(k)) | (Value::Edge(_), Value::Str(k)) => {
-            prop_access(base, k, graph)
-        }
+        (Value::Node(_), Value::Str(k))
+        | (Value::Edge(_), Value::Str(k))
+        | (Value::Map(_), Value::Str(k)) => prop_access(base, k, graph),
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (Value::List(xs), Value::Int(i)) => {
             if *i < 0 || *i as usize >= xs.len() {
@@ -717,6 +971,16 @@ fn binary(op: BinOp, l: &Value, r: &Value) -> Result<Value, EvalError> {
             })
         }
         Add | Sub | Mul | Div | Mod => arith(op, l, r),
+        Pow => {
+            if l.is_null() || r.is_null() {
+                return Ok(Value::Null);
+            }
+            let a = as_f64(l)
+                .ok_or_else(|| EvalError::Type(format!("cannot apply ^ to {}", type_name(l))))?;
+            let b = as_f64(r)
+                .ok_or_else(|| EvalError::Type(format!("cannot apply ^ to {}", type_name(r))))?;
+            Ok(Value::Float(a.powf(b)))
+        }
     }
 }
 
@@ -746,6 +1010,43 @@ fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, EvalError> {
                 return Ok(List(out));
             }
             _ => {}
+        }
+        // temporal +/- duration arithmetic
+        if let (Temporal(t), Temporal(gainsay_graph::Temporal::Duration { .. })) = (l, r) {
+            let Value::Temporal(dur) = r else {
+                unreachable!()
+            };
+            return match op {
+                Add => temporal_add(*t, dur),
+                Sub => temporal_add(*t, &negate_duration(*dur)),
+                _ => Err(EvalError::Type(format!(
+                    "cannot apply {} to {} and {}",
+                    op_name(op),
+                    type_name(l),
+                    type_name(r)
+                ))),
+            };
+        }
+        if op == Add
+            && let (Temporal(gainsay_graph::Temporal::Duration { .. }), Temporal(t)) = (l, r)
+        {
+            let Value::Temporal(dur) = l else {
+                unreachable!()
+            };
+            return temporal_add(*t, dur);
+        }
+        if let (
+            Temporal(gainsay_graph::Temporal::Duration { .. }),
+            Temporal(gainsay_graph::Temporal::Duration { .. }),
+        ) = (l, r)
+        {
+            let Value::Temporal(a) = l else {
+                unreachable!()
+            };
+            let Value::Temporal(b) = r else {
+                unreachable!()
+            };
+            return duration_arith(op, *a, *b);
         }
     }
     let li = match l {
@@ -796,6 +1097,70 @@ fn int_arith(op: BinOp, a: i64, b: i64) -> Result<Value, EvalError> {
         _ => unreachable!(),
     };
     v.map(Value::Int).ok_or(EvalError::Overflow)
+}
+
+fn op_name(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Mod => "%",
+        BinOp::Pow => "^",
+        _ => "operator",
+    }
+}
+
+fn negate_duration(d: gainsay_graph::Temporal) -> gainsay_graph::Temporal {
+    match d {
+        gainsay_graph::Temporal::Duration {
+            months,
+            days,
+            nanos,
+        } => gainsay_graph::Temporal::Duration {
+            months: -months,
+            days: -days,
+            nanos: -nanos,
+        },
+        other => other,
+    }
+}
+
+fn temporal_add(
+    t: gainsay_graph::Temporal,
+    dur: &gainsay_graph::Temporal,
+) -> Result<Value, EvalError> {
+    t.add(dur).map(Value::Temporal).map_err(EvalError::Type)
+}
+
+fn duration_arith(
+    op: BinOp,
+    a: gainsay_graph::Temporal,
+    b: gainsay_graph::Temporal,
+) -> Result<Value, EvalError> {
+    use gainsay_graph::Temporal::Duration;
+    let (
+        Duration {
+            months: am,
+            days: ad,
+            nanos: an,
+        },
+        Duration {
+            months: bm,
+            days: bd,
+            nanos: bn,
+        },
+    ) = (a, b)
+    else {
+        return Err(EvalError::Type("expected durations".into()));
+    };
+    let sign = if op == BinOp::Sub { -1 } else { 1 };
+    let r = Duration {
+        months: am + sign * bm,
+        days: ad + sign * bd,
+        nanos: an + sign * bn,
+    };
+    Ok(Value::Temporal(r))
 }
 
 fn str_pred(op: StrPredOp, s: &Value, p: &Value, negated: bool) -> Result<Value, EvalError> {
@@ -861,7 +1226,8 @@ fn call_scalar(
     let _ = distinct; // DISTINCT only meaningful for aggregates
     let _ = star;
     match lname.as_str() {
-        "count" | "sum" | "avg" | "min" | "max" | "collect" => {
+        "count" | "sum" | "avg" | "min" | "max" | "collect" | "percentilecont"
+        | "percentiledisc" | "stdev" | "stdevp" => {
             // aggregate outside projection context
             Err(EvalError::AggregateOutsideProjection(lname))
         }
@@ -913,12 +1279,15 @@ fn call_scalar(
             let v = eval_arg(args, 0, env, group, ctx)?;
             match v {
                 Value::Null => Ok(Value::Null),
-                Value::Node(id) => match ctx.graph.node(id) {
-                    Some(n) => Ok(Value::List(
-                        n.labels.iter().cloned().map(Value::Str).collect(),
-                    )),
-                    None => Err(EvalError::Other(format!("node {id} not found"))),
-                },
+                Value::Node(id) => {
+                    check_live(&Value::Node(id), ctx.graph)?;
+                    match ctx.graph.node(id) {
+                        Some(n) => Ok(Value::List(
+                            n.labels.iter().cloned().map(Value::Str).collect(),
+                        )),
+                        None => Err(EvalError::Other(format!("node {id} not found"))),
+                    }
+                }
                 other => Err(EvalError::Type(format!(
                     "labels() expects a node, got {}",
                     type_name(&other)
@@ -974,8 +1343,582 @@ fn call_scalar(
                 ))),
             }
         }
+        "abs" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Int(i) => Ok(Value::Int(i.checked_abs().ok_or(EvalError::Overflow)?)),
+                Value::Float(f) => Ok(Value::Float(f.abs())),
+                other => Err(EvalError::Type(format!(
+                    "abs() expects a number, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "sqrt" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Int(i) => Ok(Value::Float((i as f64).sqrt())),
+                Value::Float(f) => Ok(Value::Float(f.sqrt())),
+                other => Err(EvalError::Type(format!(
+                    "sqrt() expects a number, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "ceil" | "floor" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Int(_) => Ok(v),
+                Value::Float(f) => Ok(Value::Float(if lname == "ceil" {
+                    f.ceil()
+                } else {
+                    f.floor()
+                })),
+                other => Err(EvalError::Type(format!(
+                    "{lname}() expects a number, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "round" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Int(_) => Ok(v),
+                Value::Float(f) => Ok(Value::Float(f.round())),
+                other => Err(EvalError::Type(format!(
+                    "round() expects a number, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "sign" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Int(i) => Ok(Value::Int(i.signum())),
+                Value::Float(f) => Ok(Value::Int(if f.is_nan() { 0 } else { f.signum() as i64 })),
+                other => Err(EvalError::Type(format!(
+                    "sign() expects a number, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "exp" | "log" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "degrees"
+        | "radians" | "sinh" | "cosh" | "tanh" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Int(_) | Value::Float(_) => {
+                    let f = as_f64(&v).unwrap();
+                    let r = match lname.as_str() {
+                        "exp" => f.exp(),
+                        "log" => f.ln(),
+                        "log10" => f.log10(),
+                        "sin" => f.sin(),
+                        "cos" => f.cos(),
+                        "tan" => f.tan(),
+                        "asin" => f.asin(),
+                        "acos" => f.acos(),
+                        "atan" => f.atan(),
+                        "degrees" => f.to_degrees(),
+                        "radians" => f.to_radians(),
+                        "sinh" => f.sinh(),
+                        "cosh" => f.cosh(),
+                        _ => f.tanh(),
+                    };
+                    Ok(Value::Float(r))
+                }
+                other => Err(EvalError::Type(format!(
+                    "{lname}() expects a number, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "atan2" => {
+            let a = eval_arg(args, 0, env, group, ctx)?;
+            let b = eval_arg(args, 1, env, group, ctx)?;
+            match (&a, &b) {
+                (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
+                    Ok(Value::Float(as_f64(&a).unwrap().atan2(as_f64(&b).unwrap())))
+                }
+                (x, y) => Err(EvalError::Type(format!(
+                    "atan2() expects numbers, got {} and {}",
+                    type_name(x),
+                    type_name(y)
+                ))),
+            }
+        }
+        "pi" | "e" => Ok(Value::Float(if lname == "pi" {
+            std::f64::consts::PI
+        } else {
+            std::f64::consts::E
+        })),
+        "rand" => {
+            if !args.is_empty() {
+                // rand(seed) unsupported variant; still consume arg check
+                let _ = eval_arg(args, 0, env, group, ctx)?;
+            }
+            Ok(Value::Float(ctx.rand_f64()))
+        }
+        "range" => {
+            // integers only; 2-arg defaults step 1, 3-arg explicit
+            let mut vals = Vec::new();
+            for a in args.iter().take(3) {
+                match eval(a, env, group, ctx)? {
+                    Value::Int(i) => vals.push(i),
+                    Value::Null => return Ok(Value::Null),
+                    other => {
+                        return Err(EvalError::Type(format!(
+                            "range() expects integer arguments, got {}",
+                            type_name(&other)
+                        )));
+                    }
+                }
+            }
+            if vals.is_empty() || vals.len() > 3 {
+                return Err(EvalError::Type("range() expects 2 or 3 arguments".into()));
+            }
+            let (start, stop) = (vals[0], vals[1]);
+            let step = if vals.len() == 3 { vals[2] } else { 1 };
+            if step == 0 {
+                return Err(EvalError::Other("range() step must not be 0".into()));
+            }
+            let mut out = Vec::new();
+            let mut cur = start;
+            if step > 0 {
+                while cur <= stop {
+                    out.push(Value::Int(cur));
+                    match cur.checked_add(step) {
+                        Some(n) => cur = n,
+                        None => break,
+                    }
+                }
+            } else {
+                while cur >= stop {
+                    out.push(Value::Int(cur));
+                    match cur.checked_add(step) {
+                        Some(n) => cur = n,
+                        None => break,
+                    }
+                }
+            }
+            Ok(Value::List(out))
+        }
+        "head" | "tail" | "last" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::List(xs) => {
+                    let n = xs.len();
+                    let pick = match lname.as_str() {
+                        "head" => xs.first(),
+                        "last" => xs.last(),
+                        _ => None,
+                    };
+                    if lname == "tail" {
+                        Ok(Value::List(if n <= 1 {
+                            Vec::new()
+                        } else {
+                            xs[1..].to_vec()
+                        }))
+                    } else {
+                        Ok(pick.cloned().unwrap_or(Value::Null))
+                    }
+                }
+                other => Err(EvalError::Type(format!(
+                    "{lname}() expects a list, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "keys" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Node(id) => {
+                    check_live(&Value::Node(id), ctx.graph)?;
+                    match ctx.graph.node(id) {
+                        Some(n) => Ok(Value::List(
+                            n.props.keys().cloned().map(Value::Str).collect(),
+                        )),
+                        None => Err(EvalError::Other(format!("node {id} not found"))),
+                    }
+                }
+                Value::Edge(id) => {
+                    check_live(&Value::Edge(id), ctx.graph)?;
+                    match ctx.graph.edge(id) {
+                        Some(e) => Ok(Value::List(
+                            e.props.keys().cloned().map(Value::Str).collect(),
+                        )),
+                        None => Err(EvalError::Other(format!("edge {id} not found"))),
+                    }
+                }
+                Value::Map(m) => Ok(Value::List(m.keys().cloned().map(Value::Str).collect())),
+                other => Err(EvalError::Type(format!(
+                    "keys() expects a node, relationship or map, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "values" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Map(m) => Ok(Value::List(m.values().cloned().collect())),
+                other => Err(EvalError::Type(format!(
+                    "values() expects a map, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "properties" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Node(id) => {
+                    check_live(&Value::Node(id), ctx.graph)?;
+                    match ctx.graph.node(id) {
+                        Some(n) => Ok(Value::Map(n.props.clone())),
+                        None => Err(EvalError::Other(format!("node {id} not found"))),
+                    }
+                }
+                Value::Edge(id) => {
+                    check_live(&Value::Edge(id), ctx.graph)?;
+                    match ctx.graph.edge(id) {
+                        Some(e) => Ok(Value::Map(e.props.clone())),
+                        None => Err(EvalError::Other(format!("edge {id} not found"))),
+                    }
+                }
+                // properties() on a map returns the map itself (Graph9 [4])
+                Value::Map(m) => Ok(Value::Map(m.clone())),
+                other => Err(EvalError::Type(format!(
+                    "properties() expects a node or relationship, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "reverse" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::List(xs) => {
+                    let mut xs = xs;
+                    xs.reverse();
+                    Ok(Value::List(xs))
+                }
+                Value::Str(s) => Ok(Value::Str(s.chars().rev().collect())),
+                other => Err(EvalError::Type(format!(
+                    "reverse() expects a list or string, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "tolower" | "toupper" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Str(s) => Ok(Value::Str(if lname == "tolower" {
+                    s.to_lowercase()
+                } else {
+                    s.to_uppercase()
+                })),
+                other => Err(EvalError::Type(format!(
+                    "{lname}() expects a string, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "substring" => {
+            let s = eval_arg(args, 0, env, group, ctx)?;
+            let start = eval_arg(args, 1, env, group, ctx)?;
+            let len_arg = if args.len() > 2 {
+                Some(eval_arg(args, 2, env, group, ctx)?)
+            } else {
+                None
+            };
+            match (s, start, len_arg) {
+                (Value::Null, _, _) | (_, Value::Null, _) | (_, _, Some(Value::Null)) => {
+                    Ok(Value::Null)
+                }
+                (Value::Str(s), Value::Int(st), la) => {
+                    let chars: Vec<char> = s.chars().collect();
+                    let n = chars.len() as i64;
+                    // negative indexes count from end; clamp to [0, n]
+                    let norm = |i: i64| -> i64 {
+                        let i = if i < 0 { n + i } else { i };
+                        i.clamp(0, n)
+                    };
+                    let lo = norm(st);
+                    let hi = match la {
+                        Some(Value::Int(l)) => (lo + l.max(0)).min(n),
+                        Some(_) => unreachable!(),
+                        None => n,
+                    };
+                    if hi <= lo {
+                        Ok(Value::Str(String::new()))
+                    } else {
+                        Ok(Value::Str(chars[lo as usize..hi as usize].iter().collect()))
+                    }
+                }
+                (x, y, z) => Err(EvalError::Type(format!(
+                    "substring() expects (string, integer[, integer]), got {}, {}, {}",
+                    type_name(&x),
+                    type_name(&y),
+                    z.as_ref().map(type_name).unwrap_or("absent")
+                ))),
+            }
+        }
+        "split" => {
+            let s = eval_arg(args, 0, env, group, ctx)?;
+            let sep = eval_arg(args, 1, env, group, ctx)?;
+            match (s, sep) {
+                (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                (Value::Str(s), Value::Str(sep)) => {
+                    if sep.is_empty() {
+                        return Ok(Value::List(
+                            s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                        ));
+                    }
+                    Ok(Value::List(
+                        s.split(&sep as &str)
+                            .map(|p| Value::Str(p.to_string()))
+                            .collect(),
+                    ))
+                }
+                (x, y) => Err(EvalError::Type(format!(
+                    "split() expects strings, got {} and {}",
+                    type_name(&x),
+                    type_name(&y)
+                ))),
+            }
+        }
+        "replace" => {
+            let s = eval_arg(args, 0, env, group, ctx)?;
+            let find = eval_arg(args, 1, env, group, ctx)?;
+            let rep = eval_arg(args, 2, env, group, ctx)?;
+            match (s, find, rep) {
+                (Value::Null, _, _) | (_, Value::Null, _) | (_, _, Value::Null) => Ok(Value::Null),
+                (Value::Str(s), Value::Str(f), Value::Str(r)) => {
+                    Ok(Value::Str(s.replace(&f as &str, &r as &str)))
+                }
+                (x, y, z) => Err(EvalError::Type(format!(
+                    "replace() expects strings, got {}, {}, {}",
+                    type_name(&x),
+                    type_name(&y),
+                    type_name(&z)
+                ))),
+            }
+        }
+        "trim" | "ltrim" | "rtrim" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            match v {
+                Value::Null => Ok(Value::Null),
+                Value::Str(s) => {
+                    let t = s.trim();
+                    let out = match lname.as_str() {
+                        "ltrim" => t.trim_start(),
+                        "rtrim" => t.trim_end(),
+                        _ => t,
+                    };
+                    Ok(Value::Str(out.to_string()))
+                }
+                other => Err(EvalError::Type(format!(
+                    "{lname}() expects a string, got {}",
+                    type_name(&other)
+                ))),
+            }
+        }
+        "left" | "right" => {
+            let s = eval_arg(args, 0, env, group, ctx)?;
+            let n = eval_arg(args, 1, env, group, ctx)?;
+            match (s, n) {
+                (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                (Value::Str(s), Value::Int(n)) => {
+                    let chars: Vec<char> = s.chars().collect();
+                    let k = (n.max(0) as usize).min(chars.len());
+                    let out: String = if lname == "left" {
+                        chars[..k].iter().collect()
+                    } else {
+                        chars[chars.len() - k..].iter().collect()
+                    };
+                    Ok(Value::Str(out))
+                }
+                (x, y) => Err(EvalError::Type(format!(
+                    "{lname}() expects (string, integer), got {} and {}",
+                    type_name(&x),
+                    type_name(&y)
+                ))),
+            }
+        }
+        "date" | "time" | "localtime" | "localdatetime" | "datetime" | "duration" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            temporal_fn(&lname, &v)
+        }
         _ => Err(EvalError::UnsupportedFunction(name.to_string())),
     }
+}
+
+/// `date({year:..., month:..., ...})` and friends. Missing fields default:
+/// month/day = 1, time fields = 0. `timezone` accepts 'Z', '+HH:MM', '-HH:MM'.
+fn temporal_fn(name: &str, v: &Value) -> Result<Value, EvalError> {
+    use gainsay_graph::Temporal;
+    let Value::Map(m) = v else {
+        return Err(EvalError::Type(format!(
+            "{name}() expects a map argument, got {}",
+            type_name(v)
+        )));
+    };
+    let num = |k: &str, default: i64| -> Result<i64, EvalError> {
+        match m.get(k) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Int(i)) => Ok(*i),
+            Some(Value::Float(f)) if f.fract() == 0.0 => Ok(*f as i64),
+            Some(other) => Err(EvalError::Type(format!(
+                "{name}() field '{k}' must be a number, got {}",
+                type_name(other)
+            ))),
+        }
+    };
+    let field_err = |msg: &str| EvalError::Type(format!("{name}(): {msg}"));
+
+    if name == "duration" {
+        // Neo4j duration() fields: years, months, weeks, days, hours,
+        // minutes, seconds, milliseconds, microseconds, nanoseconds.
+        let years = num("years", 0)?;
+        let months = num("months", 0)? + years * 12;
+        let weeks = num("weeks", 0)?;
+        let days = num("days", 0)? + weeks * 7;
+        let mut nanos: i128 = 0;
+        for (k, mult) in [
+            ("hours", 3_600_000_000_000i128),
+            ("minutes", 60_000_000_000),
+            ("seconds", 1_000_000_000),
+            ("milliseconds", 1_000_000),
+            ("microseconds", 1_000),
+            ("nanoseconds", 1),
+        ] {
+            nanos += num(k, 0)? as i128 * mult;
+        }
+        if nanos > i64::MAX as i128 || nanos < i64::MIN as i128 {
+            return Err(field_err("duration too large"));
+        }
+        return Ok(Value::Temporal(Temporal::Duration {
+            months,
+            days,
+            nanos: nanos as i64,
+        }));
+    }
+
+    let tz = match m.get("timezone") {
+        None | Some(Value::Null) => 0i32,
+        Some(Value::Str(s)) => {
+            parse_timezone(s).ok_or_else(|| field_err(&format!("invalid timezone '{s}'")))?
+        }
+        Some(other) => {
+            return Err(field_err(&format!(
+                "timezone must be a string, got {}",
+                type_name(other)
+            )));
+        }
+    };
+
+    let has_date = matches!(name, "date" | "localdatetime" | "datetime");
+    let (year, month, day) = if has_date {
+        let y = num("year", 0)?;
+        let mo = num("month", 1)?;
+        let d = num("day", 1)?;
+        if !(1..=12).contains(&mo) {
+            return Err(field_err("month out of range"));
+        }
+        if !(1..=31).contains(&d) {
+            return Err(field_err("day out of range"));
+        }
+        (y, mo as u32, d as u32)
+    } else {
+        (0, 1, 1)
+    };
+    let _ = has_date;
+    let hour = num("hour", 0)?;
+    let minute = num("minute", 0)?;
+    let second = num("second", 0)?;
+    let nano = num("nanosecond", 0)?;
+    if !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..=60).contains(&second)
+        || !(0..1_000_000_000).contains(&nano)
+    {
+        return Err(field_err("time field out of range"));
+    }
+    let (h, mi, s, ns) = (hour as u32, minute as u32, second as u32, nano as u32);
+
+    Ok(Value::Temporal(match name {
+        "date" => Temporal::Date { year, month, day },
+        "localtime" => Temporal::LocalTime {
+            hour: h,
+            minute: mi,
+            second: s,
+            nano: ns,
+        },
+        "time" => Temporal::Time {
+            hour: h,
+            minute: mi,
+            second: s,
+            nano: ns,
+            offset_secs: tz,
+        },
+        "localdatetime" => Temporal::LocalDateTime {
+            year,
+            month,
+            day,
+            hour: h,
+            minute: mi,
+            second: s,
+            nano: ns,
+        },
+        "datetime" => Temporal::DateTime {
+            year,
+            month,
+            day,
+            hour: h,
+            minute: mi,
+            second: s,
+            nano: ns,
+            offset_secs: tz,
+        },
+        _ => unreachable!(),
+    }))
+}
+
+/// Parse 'Z', '+HH:MM', '-HH:MM', '+HHMM', '+HH' into offset seconds.
+fn parse_timezone(s: &str) -> Option<i32> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let (sign, rest) = match s.as_bytes().first()? {
+        b'+' => (1i32, &s[1..]),
+        b'-' => (-1i32, &s[1..]),
+        _ => return None,
+    };
+    let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
+        (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)
+    } else if rest.len() == 4 {
+        (
+            rest[..2].parse::<i32>().ok()?,
+            rest[2..].parse::<i32>().ok()?,
+        )
+    } else {
+        (rest.parse::<i32>().ok()?, 0)
+    };
+    if !(0..24).contains(&hh) || !(0..60).contains(&mm) {
+        return None;
+    }
+    Some(sign * (hh * 3600 + mm * 60))
 }
 
 fn eval_arg(
@@ -1057,6 +2000,7 @@ fn to_string_value(v: &Value) -> Result<Value, EvalError> {
             }
             Ok(Value::Str(format!("[{}]", parts.join(", "))))
         }
+        Value::Temporal(t) => Ok(Value::Str(t.display())),
         other => Err(EvalError::Type(format!(
             "toString cannot stringify {}",
             type_name(other)
@@ -1184,6 +2128,91 @@ fn eval_aggregate(
                 }
                 Ok(best)
             }
+        }
+        "percentilecont" | "percentiledisc" => {
+            if vals.is_empty() {
+                return Ok(Value::Null);
+            }
+            // percentile is the second argument, evaluated once per group
+            let pexpr = args.get(1).ok_or_else(|| {
+                EvalError::Type(format!("{name}() requires a percentile argument"))
+            })?;
+            let prow: &Binding = group.rows.first().unwrap_or(_env);
+            let pv = eval(pexpr, prow, None, ctx)?;
+            let p = match pv {
+                Value::Null => return Ok(Value::Null),
+                Value::Int(i) => i as f64,
+                Value::Float(f) => f,
+                other => {
+                    return Err(EvalError::Type(format!(
+                        "{name}() percentile must be a number, got {}",
+                        type_name(&other)
+                    )));
+                }
+            };
+            if !(0.0..=1.0).contains(&p) {
+                return Err(EvalError::Other(format!(
+                    "{name}() percentile out of range [0,1]"
+                )));
+            }
+            // sort ascending numerically; percentiles require numbers
+            let mut sorted: Vec<&Value> = vals.iter().collect();
+            sorted.sort_by(|a, b| {
+                let fa = as_f64(a).unwrap_or(f64::NAN);
+                let fb = as_f64(b).unwrap_or(f64::NAN);
+                fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            if sorted.iter().any(|v| as_f64(v).is_none()) {
+                let bad = sorted.iter().find(|v| as_f64(v).is_none()).unwrap();
+                return Err(EvalError::Type(format!(
+                    "{name}() expects numeric values, got {}",
+                    type_name(bad)
+                )));
+            }
+            let nums: Vec<f64> = sorted.iter().map(|v| as_f64(v).unwrap()).collect();
+            let n = nums.len() as f64;
+            if name == "percentiledisc" {
+                // nearest-rank: element at ceil(p*n), 1-indexed
+                let rank = (p * n).ceil().max(1.0) as usize;
+                let idx = (rank - 1).min(sorted.len() - 1);
+                return Ok(sorted[idx].clone());
+            }
+            // percentileCont: linear interpolation at p*(n-1)
+            let pos = p * (n - 1.0);
+            let lo = pos.floor() as usize;
+            let hi = (lo + 1).min(nums.len() - 1);
+            let frac = pos - lo as f64;
+            Ok(Value::Float(nums[lo] + frac * (nums[hi] - nums[lo])))
+        }
+        "stdev" | "stdevp" => {
+            if vals.is_empty() {
+                return Ok(Value::Null);
+            }
+            let mut sum = 0.0f64;
+            let mut sq = 0.0f64;
+            let mut n = 0u64;
+            for v in &vals {
+                match as_f64(v) {
+                    Some(f) => {
+                        sum += f;
+                        sq += f * f;
+                        n += 1;
+                    }
+                    None => {
+                        return Err(EvalError::Type(format!(
+                            "{name}() expects numeric values, got {}",
+                            type_name(v)
+                        )));
+                    }
+                }
+            }
+            let nf = n as f64;
+            let denom = if name == "stdev" { nf - 1.0 } else { nf };
+            if denom <= 0.0 {
+                return Ok(Value::Null);
+            }
+            let var = (sq - sum * sum / nf) / denom;
+            Ok(Value::Float(var.max(0.0).sqrt()))
         }
         other => Err(EvalError::UnsupportedAggregate(other.to_string())),
     }

@@ -11,10 +11,10 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gainsay_exec::{ExecConfig, exec_query};
+use gainsay_exec::{ExecConfig, exec_query_mut, exec_script};
 use gainsay_graph::Value;
 use gainsay_graph::{Graph, parse_create_script};
-use gainsay_parse::parse;
+use gainsay_parse::{parse, parse_script};
 
 // ---------------------------------------------------------------------------
 // Gherkin-lite parsing
@@ -278,6 +278,8 @@ enum Pat {
     Edge(EntDesc),
     Path(Vec<PathElem>),
     List(Vec<Pat>),
+    Map(Vec<(String, Pat)>),
+    Val(Value),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -298,14 +300,20 @@ enum PathElem {
 /// descriptors parse into `Pat`. Returns None when unrepresentable.
 fn cell_expected(s: &str) -> Option<Expected> {
     let s = s.trim();
-    if let Some(p) = parse_pat(s) {
-        return Some(Expected::Pat(p));
+    match parse_pat(s) {
+        Some(Pat::Val(v)) => Some(Expected::Val(v)),
+        Some(p) => Some(Expected::Pat(p)),
+        None => cell_value(s).map(Expected::Val),
     }
-    cell_value(s).map(Expected::Val)
 }
 
+/// Recursive cell-pattern parser: scalars, lists, maps, and entity
+/// descriptors (`(:A)`, `[:T]`, `<...>`) in any nesting.
 fn parse_pat(s: &str) -> Option<Pat> {
     let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
     if let Some(rest) = s.strip_prefix('(') {
         let (desc, used) = parse_ent_inner(rest, ')')?;
         if s[used + 1..].trim().is_empty() {
@@ -320,9 +328,8 @@ fn parse_pat(s: &str) -> Option<Pat> {
         if s.len() < 2 {
             return None;
         }
-        let inner = &s[1..s.len() - 1];
-        let t = inner.trim_start();
-        // edge descriptor `[:T ...]` or list of entity patterns
+        let t = s.strip_prefix('[')?.trim_start();
+        // edge descriptor `[:T ...]`
         if t.starts_with(':') {
             let (desc, used) = parse_ent_inner(t, ']')?;
             if t[used..].trim().is_empty() {
@@ -330,19 +337,83 @@ fn parse_pat(s: &str) -> Option<Pat> {
             }
             return None;
         }
-        if t.starts_with('(') || t.starts_with('<') || t.starts_with('[') {
-            let mut items = Vec::new();
-            for part in split_commas(inner) {
-                let p = part.trim();
-                if p.is_empty() {
-                    continue;
-                }
-                items.push(parse_pat(p)?);
+        // bracketed list of cell patterns `[a, b, ...]`
+        let inner = s.strip_suffix(']')?;
+        let inner = &inner[1..];
+        let mut items = Vec::new();
+        for part in split_commas(inner) {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
             }
-            return Some(Pat::List(items));
+            items.push(parse_pat(p)?);
+        }
+        return Some(Pat::List(items));
+    }
+    if s.starts_with('{') {
+        if let Some((entries, used)) = parse_map_pat(s) {
+            if s[used..].trim().is_empty() {
+                return Some(Pat::Map(entries));
+            }
+            return None;
+        }
+        // fall through to scalar parse (e.g. graph::map literals)
+        return cell_value(s).map(Pat::Val);
+    }
+    cell_value(s).map(Pat::Val)
+}
+
+/// Parse `{k: pat, ...}` where values may be entity descriptors.
+/// Returns (entries, bytes consumed including closing brace).
+fn parse_map_pat(s: &str) -> Option<(Vec<(String, Pat)>, usize)> {
+    let inner = s.strip_prefix('{')?;
+    // find matching close brace at depth 0
+    let mut depth = 0i32;
+    let mut in_str: Option<char> = None;
+    let mut esc = false;
+    let mut end = None;
+    for (i, c) in inner.char_indices() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if c == '\\' && in_str.is_some() {
+            esc = true;
+            continue;
+        }
+        match in_str {
+            Some(q) if c == q => in_str = None,
+            None if c == '\'' || c == '"' => in_str = Some(c),
+            _ => {}
+        }
+        if in_str.is_some() {
+            continue;
+        }
+        match c {
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => {
+                if c == '}' && depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
         }
     }
-    None
+    let end = end?;
+    let body = &inner[..end];
+    let mut entries = Vec::new();
+    for kv in split_commas(body) {
+        let kv = kv.trim();
+        if kv.is_empty() {
+            continue;
+        }
+        let (k, v) = kv.split_once(':')?;
+        let key = k.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+        entries.push((key, parse_pat(v.trim())?));
+    }
+    Some((entries, end + 2))
 }
 
 /// Parse entity body up to `closer`: `:A:B {k: v}` or `{k: v}` or empty.
@@ -478,7 +549,9 @@ fn parse_path(s: &str) -> Option<Vec<PathElem>> {
 fn value_eq_cell(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Float(x), Value::Float(y)) => {
-            if *x == 0.0 && *y == 0.0 {
+            if x.is_nan() || y.is_nan() {
+                x.is_nan() && y.is_nan()
+            } else if *x == 0.0 && *y == 0.0 {
                 true
             } else {
                 x == y
@@ -486,6 +559,16 @@ fn value_eq_cell(a: &Value, b: &Value) -> bool {
         }
         (Value::List(xs), Value::List(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| value_eq_cell(x, y))
+        }
+        (Value::Map(x), Value::Map(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, xv)| y.get(k).is_some_and(|yv| value_eq_cell(xv, yv)))
+        }
+        // TCK writes temporal expected values as quoted strings
+        // ('1910-05-06', '12:31:14.645876123+01:00'); compare display form.
+        (Value::Temporal(t), Value::Str(s)) | (Value::Str(s), Value::Temporal(t)) => {
+            t.display() == *s
         }
         _ => a == b,
     }
@@ -577,6 +660,15 @@ fn pat_matches(p: &Pat, v: &Value, g: &Graph, sort_lists: bool) -> bool {
             }
             true
         }
+        (Pat::Map(entries), Value::Map(m)) => {
+            if entries.len() != m.len() {
+                return false;
+            }
+            entries
+                .iter()
+                .all(|(k, p)| m.get(k).is_some_and(|v| pat_matches(p, v, g, sort_lists)))
+        }
+        (Pat::Val(ev), v) => value_eq_cell(ev, v),
         _ => false,
     }
 }
@@ -663,6 +755,9 @@ fn cell_value(s: &str) -> Option<Value> {
     if s.eq_ignore_ascii_case("null") {
         return Some(Value::Null);
     }
+    if s.eq_ignore_ascii_case("nan") {
+        return Some(Value::Float(f64::NAN));
+    }
     if s == "true" {
         return Some(Value::Bool(true));
     }
@@ -685,6 +780,9 @@ fn cell_value(s: &str) -> Option<Value> {
             items.push(cell_value(&part)?);
         }
         return Some(Value::List(items));
+    }
+    if s.starts_with('{') {
+        return Value::parse_literal(s).ok();
     }
     if let Ok(i) = s.parse::<i64>() {
         return Some(Value::Int(i));
@@ -779,6 +877,9 @@ fn canon(v: &Value, sort_lists: bool) -> String {
                 format!("Float({f:?})")
             }
         }
+        // TCK writes temporal expected values as quoted strings
+        // ('1910-05-06'); canon them identically for comparison.
+        Value::Temporal(t) => format!("Str({:?})", t.display()),
         other => format!("{other:?}"),
     }
 }
@@ -803,6 +904,7 @@ enum Outcome {
 struct Ctx {
     graph: Graph,
     outcome: Option<Outcome>,
+    params: BTreeMap<String, Value>,
 }
 
 /// Canonical "any graph": two labeled nodes with props, two rel types,
@@ -847,6 +949,7 @@ fn run_scenario(sc: &Scenario) -> Result<String, String> {
     let mut ctx = Ctx {
         graph: Graph::empty(),
         outcome: None,
+        params: BTreeMap::new(),
     };
     let mut skip: Option<String> = None;
 
@@ -861,18 +964,62 @@ fn run_scenario(sc: &Scenario) -> Result<String, String> {
                 skip = Some("SKIP:having executed without docstring".into());
                 break;
             };
-            match parse_create_script(doc) {
-                Ok(g) => ctx.graph = merge_graph(&ctx.graph, &g),
-                Err(e) => {
-                    skip = Some(format!("SKIP:create script error: {e}"));
-                    break;
+            // Full Cypher scripts (MATCH/UNWIND/CREATE/...) run directly on
+            // the scenario graph; fall back to the legacy CREATE-only parser.
+            match parse_script(doc) {
+                Ok(queries) => {
+                    let cfg = ExecConfig {
+                        max_varlen: 64,
+                        step_budget: 100_000_000,
+                        timeout: std::time::Duration::from_secs(120),
+                        params: ctx.params.clone(),
+                    };
+                    let mut failed = false;
+                    for q in &queries {
+                        if let Err(e) = exec_script(q, &mut ctx.graph, &cfg) {
+                            eprintln!("SCRIPT-EXEC-ERR {} :: {e}", sc.name);
+                            skip = Some(format!("SKIP:script exec error: {e}"));
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
                 }
+                Err(_) => match parse_create_script(doc) {
+                    Ok(g) => ctx.graph = merge_graph(&ctx.graph, &g),
+                    Err(e) => {
+                        eprintln!("CREATE-ERR {} :: {e}", sc.name);
+                        skip = Some(format!("SKIP:create script error: {e}"));
+                        break;
+                    }
+                },
             }
             continue;
         }
         if text.starts_with("parameters are") {
-            skip = Some("SKIP:parameters".into());
-            break;
+            // table rows are (name, value) pairs; every row is data
+            let mut ok = true;
+            for row in &st.table {
+                if row.len() < 2 {
+                    continue;
+                }
+                match cell_value(row[1].trim()) {
+                    Some(v) => {
+                        ctx.params.insert(row[0].trim().to_string(), v);
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                skip = Some("SKIP:unrepresentable parameter value".into());
+                break;
+            }
+            continue;
         }
         if text.starts_with("the side effects should be") {
             skip = Some("SKIP:side effects".into());
@@ -902,11 +1049,28 @@ fn run_scenario(sc: &Scenario) -> Result<String, String> {
                     };
                     ctx.outcome = Some(match parse(doc) {
                         Err(e) if e.is_unsupported() => {
-                            skip = Some(format!("SKIP:unsupported query: {e}"));
+                            // surface the unsupported feature name in reports
+                            let msg = e.to_string();
+                            let feat = msg.rsplit(": ").next().unwrap_or(&msg);
+                            skip = Some(format!("SKIP:unsupported query ({feat})"));
                             break;
                         }
                         Err(_e) => Outcome::ParseErr,
-                        Ok(q) => match exec_query(&q, &ctx.graph, &ExecConfig::default()) {
+                        Ok(q) => match exec_query_mut(
+                            &q,
+                            &mut ctx.graph,
+                            &ExecConfig {
+                                // TCK has million-row UNWIND scenarios and
+                                // var-length chains deeper than the prod
+                                // default of 6 (Match4 builds a 21-edge
+                                // chain); the step budget still bounds
+                                // cyclic-graph enumeration.
+                                max_varlen: 64,
+                                step_budget: 100_000_000,
+                                timeout: std::time::Duration::from_secs(120),
+                                params: ctx.params.clone(),
+                            },
+                        ) {
                             Ok(rs) => Outcome::Rows(rs),
                             Err(_e) => Outcome::ExecErr,
                         },

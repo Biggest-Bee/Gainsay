@@ -33,6 +33,8 @@ pub struct ExecConfig {
     pub step_budget: u64,
     /// Wall-clock timeout per query execution.
     pub timeout: Duration,
+    /// Bound parameters for `$name` / `$1` references in the query.
+    pub params: std::collections::BTreeMap<String, gainsay_graph::Value>,
 }
 
 impl Default for ExecConfig {
@@ -41,6 +43,7 @@ impl Default for ExecConfig {
             max_varlen: 6,
             step_budget: 5_000_000,
             timeout: Duration::from_millis(500),
+            params: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -50,8 +53,26 @@ impl Default for ExecConfig {
 /// Errors are typed: type errors, division by zero, overflow, budget/timeout
 /// exhaustion, and unsupported constructs all surface as `ExecError` - a query
 /// that errors where its pair does not is a real differential finding.
+///
+/// Write clauses (CREATE/MERGE/SET/DELETE) execute against a scratch clone;
+/// the caller's graph is unchanged. Use `exec_query_mut` to persist writes.
 pub fn exec_query(query: &Query, graph: &Graph, cfg: &ExecConfig) -> Result<ResultSet, ExecError> {
     exec::execute(query, graph, cfg)
+}
+
+/// Execute a parsed query, applying write clauses to `graph` in place.
+pub fn exec_query_mut(
+    query: &Query,
+    graph: &mut Graph,
+    cfg: &ExecConfig,
+) -> Result<ResultSet, ExecError> {
+    exec::execute_mut(query, graph, cfg)
+}
+
+/// Execute one statement of a graph-setup script (no RETURN required);
+/// write clauses mutate `graph` in place.
+pub fn exec_script(query: &Query, graph: &mut Graph, cfg: &ExecConfig) -> Result<(), ExecError> {
+    exec::execute_script(query, graph, cfg)
 }
 
 /// Top-level execution failure.

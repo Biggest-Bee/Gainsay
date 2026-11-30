@@ -2,9 +2,11 @@
 #![forbid(unsafe_code)]
 
 mod create;
+mod temporal;
 mod value;
 
 pub use create::{parse_create_script, to_create_script};
+pub use temporal::Temporal;
 pub use value::{Value, quote_string as quote_pub, unquote_string as unquote_pub};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,12 +78,19 @@ pub enum GraphError {
 
 /// An in-memory property graph. Node and edge ids are dense (`0..n`) and equal
 /// to their index in `nodes`/`edges`. Adjacency is built once at construction.
+///
+/// `deleted_nodes`/`deleted_edges` implement query-time DELETE semantics:
+/// deleted entities stay in `nodes`/`edges` (so bindings that still reference
+/// them can read type/labels/properties, matching Neo4j's entity-snapshot
+/// behavior) but are skipped by all match/traversal enumeration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     out_adj: Vec<Vec<EdgeId>>,
     in_adj: Vec<Vec<EdgeId>>,
+    deleted_nodes: BTreeSet<NodeId>,
+    deleted_edges: BTreeSet<EdgeId>,
 }
 
 impl Graph {
@@ -117,6 +126,8 @@ impl Graph {
             edges,
             out_adj,
             in_adj,
+            deleted_nodes: BTreeSet::new(),
+            deleted_edges: BTreeSet::new(),
         })
     }
 
@@ -126,6 +137,8 @@ impl Graph {
             edges: Vec::new(),
             out_adj: Vec::new(),
             in_adj: Vec::new(),
+            deleted_nodes: BTreeSet::new(),
+            deleted_edges: BTreeSet::new(),
         }
     }
 
@@ -168,6 +181,84 @@ impl Graph {
 
     pub fn edge_count(&self) -> usize {
         self.edges.len()
+    }
+
+    // ----- write-clause support (CREATE / SET / DELETE / MERGE) -----
+
+    /// Append a new node; returns its dense id. New ids never collide with
+    /// deleted ones because deletion is tombstone-based, not removal.
+    pub fn add_node(&mut self, labels: BTreeSet<String>, props: BTreeMap<String, Value>) -> NodeId {
+        let id = self.nodes.len() as NodeId;
+        self.nodes.push(Node { id, labels, props });
+        self.out_adj.push(Vec::new());
+        self.in_adj.push(Vec::new());
+        id
+    }
+
+    /// Append a new edge between existing (possibly deleted) endpoint ids.
+    pub fn add_edge(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        ty: impl Into<String>,
+        props: BTreeMap<String, Value>,
+    ) -> EdgeId {
+        let id = self.edges.len() as EdgeId;
+        self.edges.push(Edge {
+            id,
+            src,
+            dst,
+            ty: ty.into(),
+            props,
+        });
+        self.out_adj[src as usize].push(id);
+        self.in_adj[dst as usize].push(id);
+        id
+    }
+
+    /// Mark an edge deleted. The edge remains readable via `edge(id)` for
+    /// bindings that still reference it, but match/traversal skips it.
+    pub fn mark_edge_deleted(&mut self, id: EdgeId) {
+        if id as usize >= self.edges.len() {
+            return;
+        }
+        self.deleted_edges.insert(id);
+    }
+
+    /// Mark a node deleted without touching incident edges. Callers must
+    /// ensure no live edges remain (plain DELETE semantics).
+    pub fn mark_node_deleted(&mut self, id: NodeId) {
+        if id as usize >= self.nodes.len() {
+            return;
+        }
+        self.deleted_nodes.insert(id);
+    }
+
+    /// DETACH DELETE: mark the node and every incident edge deleted.
+    pub fn mark_node_deleted_detach(&mut self, id: NodeId) {
+        if id as usize >= self.nodes.len() {
+            return;
+        }
+        self.deleted_nodes.insert(id);
+        for eid in self.incident_edges(id) {
+            self.deleted_edges.insert(eid);
+        }
+    }
+
+    /// Live (non-deleted) incident edge ids for `node`.
+    pub fn live_incident_edges(&self, node: NodeId) -> Vec<EdgeId> {
+        self.incident_edges(node)
+            .into_iter()
+            .filter(|e| !self.deleted_edges.contains(e))
+            .collect()
+    }
+
+    pub fn is_node_deleted(&self, id: NodeId) -> bool {
+        self.deleted_nodes.contains(&id)
+    }
+
+    pub fn is_edge_deleted(&self, id: EdgeId) -> bool {
+        self.deleted_edges.contains(&id)
     }
 
     /// Remove a node and all incident edges, renumbering remaining ids densely.

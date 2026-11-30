@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use crate::eval::{
-    self, Binding, Ctx, GroupCtx, contains_aggregate, eval, is_aggregate_name, truthy,
+    self, Binding, Ctx, GroupCtx, contains_aggregate, contains_volatile, eval, is_aggregate_name,
+    truthy,
 };
 use crate::{EvalError, ExecConfig, ExecError};
 use gainsay_graph::{EdgeId, Graph, NodeId, PathStep, Value};
@@ -32,7 +33,75 @@ struct PState {
 }
 
 pub fn execute(query: &Query, graph: &Graph, cfg: &ExecConfig) -> Result<ResultSet, ExecError> {
-    validate(query)?;
+    if has_write_clauses(query) {
+        // Read-only caller: run writes against a scratch clone so RETURN
+        // still observes them; mutations are discarded.
+        let mut g = graph.clone();
+        return execute_mut(query, &mut g, cfg);
+    }
+    let pre_scopes = validate(query)?;
+    let mut rs = run_clauses(query, &pre_scopes, graph, cfg)?;
+    for u in &query.unions {
+        let rhs = execute(&u.query, graph, cfg)?;
+        rs = merge_union(rs, rhs, u.all)?;
+    }
+    if !query.unions.is_empty() {
+        // UNION output order is unspecified
+        rs.ordered = false;
+    }
+    Ok(rs)
+}
+
+/// True if the query (or any UNION branch) contains a write clause.
+fn has_write_clauses(query: &Query) -> bool {
+    query.clauses.iter().any(|c| {
+        matches!(
+            c,
+            Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_)
+        )
+    }) || query.unions.iter().any(|u| has_write_clauses(&u.query))
+}
+
+/// Execute a query, applying write clauses to `graph` in place.
+pub fn execute_mut(
+    query: &Query,
+    graph: &mut Graph,
+    cfg: &ExecConfig,
+) -> Result<ResultSet, ExecError> {
+    execute_inner(query, graph, cfg, true)
+}
+
+/// Execute one statement of a setup script: clauses run and mutate `graph`;
+/// a trailing RETURN/WITH is allowed but its result is discarded.
+pub fn execute_script(query: &Query, graph: &mut Graph, cfg: &ExecConfig) -> Result<(), ExecError> {
+    execute_inner(query, graph, cfg, false).map(|_| ())
+}
+
+fn execute_inner(
+    query: &Query,
+    graph: &mut Graph,
+    cfg: &ExecConfig,
+    require_projection: bool,
+) -> Result<ResultSet, ExecError> {
+    let pre_scopes = validate(query)?;
+    let mut rs = run_clauses_mut(query, &pre_scopes, graph, cfg, require_projection)?;
+    for u in &query.unions {
+        let rhs = execute_inner(&u.query, graph, cfg, true)?;
+        rs = merge_union(rs, rhs, u.all)?;
+    }
+    if !query.unions.is_empty() {
+        rs.ordered = false;
+    }
+    Ok(rs)
+}
+
+/// Execute the clause sequence of one query part (no UNION handling).
+fn run_clauses(
+    query: &Query,
+    pre_scopes: &[BTreeSet<String>],
+    graph: &Graph,
+    cfg: &ExecConfig,
+) -> Result<ResultSet, ExecError> {
     let mut ctx = Ctx::new(graph, cfg);
     let mut table: Vec<Binding> = vec![Binding::new()];
 
@@ -45,11 +114,12 @@ pub fn execute(query: &Query, graph: &Graph, cfg: &ExecConfig) -> Result<ResultS
                 table = exec_unwind(u, table, &mut ctx)?;
             }
             Clause::With(p) => {
-                let (bindings, _, _, _) = run_projection(table, p, &mut ctx)?;
+                let (bindings, _, _, _) = run_projection(table, p, &pre_scopes[i], &mut ctx)?;
                 table = bindings;
             }
             Clause::Return(p) => {
-                let (_, columns, rows, ordered) = run_projection(table, p, &mut ctx)?;
+                let (_, columns, rows, ordered) =
+                    run_projection(table, p, &pre_scopes[i], &mut ctx)?;
                 if i + 1 != query.clauses.len() {
                     return Err(ExecError::Unsupported("clauses after RETURN".into()));
                 }
@@ -59,9 +129,139 @@ pub fn execute(query: &Query, graph: &Graph, cfg: &ExecConfig) -> Result<ResultS
                     ordered,
                 });
             }
+            // Write clauses are routed through execute_mut; unreachable here.
+            Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) => {
+                return Err(ExecError::Unsupported("write clause in read path".into()));
+            }
         }
     }
     Err(ExecError::NoProjection)
+}
+
+/// Budget/RNG/deadline carried across per-clause contexts in the mutable
+/// execution path (write clauses need `&mut Graph`, so a single long-lived
+/// `Ctx` cannot borrow it).
+struct ExecState {
+    steps: u64,
+    rng: u64,
+    deadline: std::time::Instant,
+}
+
+impl ExecState {
+    fn new(cfg: &ExecConfig) -> Self {
+        Self {
+            steps: 0,
+            rng: 0x9E37_79B9_7F4A_7C15,
+            deadline: std::time::Instant::now() + cfg.timeout,
+        }
+    }
+
+    fn ctx_for<'a>(&self, graph: &'a Graph, cfg: &'a ExecConfig) -> Ctx<'a> {
+        Ctx {
+            graph,
+            cfg,
+            deadline: self.deadline,
+            steps: self.steps,
+            rng: self.rng,
+        }
+    }
+
+    fn sync(&mut self, ctx: &Ctx<'_>) {
+        self.steps = ctx.steps;
+        self.rng = ctx.rng;
+    }
+}
+
+/// Mutable variant of `run_clauses`: identical read-clause behavior, plus
+/// CREATE/MERGE/SET/DELETE. A fresh `Ctx` is created per clause so the graph
+/// can be mutably borrowed between clauses.
+#[allow(clippy::too_many_lines)]
+fn run_clauses_mut(
+    query: &Query,
+    pre_scopes: &[BTreeSet<String>],
+    graph: &mut Graph,
+    cfg: &ExecConfig,
+    require_projection: bool,
+) -> Result<ResultSet, ExecError> {
+    let mut st = ExecState::new(cfg);
+    let mut table: Vec<Binding> = vec![Binding::new()];
+
+    for (i, clause) in query.clauses.iter().enumerate() {
+        match clause {
+            Clause::Match(m) => {
+                let mut ctx = st.ctx_for(graph, cfg);
+                table = exec_match(m, table, &mut ctx)?;
+                st.sync(&ctx);
+            }
+            Clause::Unwind(u) => {
+                let mut ctx = st.ctx_for(graph, cfg);
+                table = exec_unwind(u, table, &mut ctx)?;
+                st.sync(&ctx);
+            }
+            Clause::With(p) => {
+                let mut ctx = st.ctx_for(graph, cfg);
+                let (bindings, _, _, _) = run_projection(table, p, &pre_scopes[i], &mut ctx)?;
+                table = bindings;
+                st.sync(&ctx);
+            }
+            Clause::Return(p) => {
+                let mut ctx = st.ctx_for(graph, cfg);
+                let (_, columns, rows, ordered) =
+                    run_projection(table, p, &pre_scopes[i], &mut ctx)?;
+                st.sync(&ctx);
+                if i + 1 != query.clauses.len() {
+                    return Err(ExecError::Unsupported("clauses after RETURN".into()));
+                }
+                return Ok(ResultSet {
+                    columns,
+                    rows,
+                    ordered,
+                });
+            }
+            Clause::Create(c) => {
+                table = exec_create(&c.patterns, table, graph, cfg, &mut st)?;
+            }
+            Clause::Merge(c) => {
+                table = exec_merge(&c.patterns, table, graph, cfg, &mut st)?;
+            }
+            Clause::Set(c) => {
+                exec_set(&c.items, &table, graph, cfg, &mut st)?;
+            }
+            Clause::Delete(c) => {
+                exec_delete(&c.exprs, c.detach, &table, graph, cfg, &mut st)?;
+            }
+        }
+    }
+    // A query ending in a write clause yields a unit (empty) result.
+    let ends_in_write = matches!(
+        query.clauses.last(),
+        Some(Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_))
+    );
+    if require_projection && !ends_in_write {
+        return Err(ExecError::NoProjection);
+    }
+    Ok(ResultSet {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        ordered: false,
+    })
+}
+
+/// Merge two UNION branch result sets. `all` = UNION ALL (keep duplicates).
+fn merge_union(mut lhs: ResultSet, rhs: ResultSet, all: bool) -> Result<ResultSet, ExecError> {
+    if lhs.columns.len() != rhs.columns.len() {
+        return Err(verr("UNION branches must have the same number of columns"));
+    }
+    if all {
+        lhs.rows.extend(rhs.rows);
+    } else {
+        let mut seen = std::collections::BTreeSet::new();
+        for row in lhs.rows.iter().chain(rhs.rows.iter()) {
+            seen.insert(row.clone());
+        }
+        lhs.rows = seen.into_iter().collect();
+    }
+    Ok(lhs)
 }
 
 // ---------------------------------------------------------------------------
@@ -82,13 +282,18 @@ fn expr_vars(e: &Expr, out: &mut BTreeSet<String>) {
 /// `bound` carries comprehension-local bindings down the tree.
 fn expr_free_vars(e: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeSet<String>) {
     match &e.kind {
-        ExprKind::Lit(_) => {}
+        ExprKind::Lit(_) | ExprKind::Param(_) | ExprKind::Star => {}
         ExprKind::Var(v) => {
             if !bound.contains(v) {
                 out.insert(v.clone());
             }
         }
         ExprKind::List(xs) => xs.iter().for_each(|x| expr_free_vars(x, bound, out)),
+        ExprKind::Map(entries) => {
+            for (_, v) in entries {
+                expr_free_vars(v, bound, out);
+            }
+        }
         ExprKind::ListComp {
             var,
             list,
@@ -194,6 +399,15 @@ fn expr_free_vars(e: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeSet<Str
         ExprKind::Index { base, idx } => {
             expr_free_vars(base, bound, out);
             expr_free_vars(idx, bound, out);
+        }
+        ExprKind::Slice { base, lower, upper } => {
+            expr_free_vars(base, bound, out);
+            if let Some(l) = lower {
+                expr_free_vars(l, bound, out);
+            }
+            if let Some(u) = upper {
+                expr_free_vars(u, bound, out);
+            }
         }
         ExprKind::Unary { expr, .. } => expr_free_vars(expr, bound, out),
         ExprKind::Binary { left, right, .. } => {
@@ -322,6 +536,15 @@ fn collect_child_exprs<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
             f(base);
             f(idx);
         }
+        ExprKind::Slice { base, lower, upper } => {
+            f(base);
+            if let Some(l) = lower {
+                f(l);
+            }
+            if let Some(u) = upper {
+                f(u);
+            }
+        }
         ExprKind::Unary { expr, .. } => f(expr),
         ExprKind::Binary { left, right, .. } => {
             f(left);
@@ -407,7 +630,12 @@ fn collect_child_exprs<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
                 }
             }
         }
-        ExprKind::Lit(_) | ExprKind::Var(_) => {}
+        ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Param(_) | ExprKind::Star => {}
+        ExprKind::Map(entries) => {
+            for (_, v) in entries {
+                f(v);
+            }
+        }
     }
 }
 
@@ -440,7 +668,9 @@ fn inner_agg_vars(e: &Expr, inside: bool, out: &mut BTreeSet<String>) {
 fn root_var(e: &Expr) -> Option<String> {
     match &e.kind {
         ExprKind::Var(v) => Some(v.clone()),
-        ExprKind::Prop { base, .. } | ExprKind::Index { base, .. } => root_var(base),
+        ExprKind::Prop { base, .. }
+        | ExprKind::Index { base, .. }
+        | ExprKind::Slice { base, .. } => root_var(base),
         ExprKind::LabelTest { expr, .. } => root_var(expr),
         _ => None,
     }
@@ -529,79 +759,23 @@ enum VarKind {
     Edge,
     Path,
     List,
+    Map,
     Scalar,
     Other,
 }
 
-fn validate(query: &Query) -> Result<(), ExecError> {
+/// Validates the query and returns the variable scope in effect *before*
+/// each clause (used to expand `*` projections).
+fn validate(query: &Query) -> Result<Vec<BTreeSet<String>>, ExecError> {
     let mut scope: BTreeSet<String> = BTreeSet::new();
     let mut kinds: BTreeMap<String, VarKind> = BTreeMap::new();
+    let mut pre_scopes: Vec<BTreeSet<String>> = Vec::with_capacity(query.clauses.len());
     for clause in &query.clauses {
+        pre_scopes.push(scope.clone());
         match clause {
             Clause::Match(m) => {
                 for pat in &m.patterns {
-                    // pass 1: bind all vars + check rel uniqueness
-                    if let Some(pv) = &pat.path_var {
-                        // VariableAlreadyBound: a path var name must be fresh
-                        // in the whole query scope and within this clause.
-                        if scope.contains(pv) {
-                            return Err(verr(format!("variable `{pv}` is already bound")));
-                        }
-                        scope.insert(pv.clone());
-                        kinds.insert(pv.clone(), VarKind::Path);
-                    }
-                    let mut rel_vars = BTreeSet::new();
-                    for part in &pat.parts {
-                        match part {
-                            PatternPart::Node(n) => {
-                                if let Some(v) = &n.var {
-                                    match kinds.get(v) {
-                                        None | Some(VarKind::Node) | Some(VarKind::Other) => {
-                                            kinds.insert(v.clone(), VarKind::Node);
-                                        }
-                                        Some(_) => {
-                                            return Err(verr(format!(
-                                                "variable `{v}` used as a node but bound to a different type"
-                                            )));
-                                        }
-                                    }
-                                    scope.insert(v.clone());
-                                }
-                            }
-                            PatternPart::Rel(r) => {
-                                if let Some(v) = &r.var {
-                                    if !rel_vars.insert(v.clone()) {
-                                        return Err(verr(format!(
-                                            "relationship `{v}` bound twice in one pattern"
-                                        )));
-                                    }
-                                    // `[rs*]` accepts a list of relationships
-                                    let ok = match kinds.get(v) {
-                                        None | Some(VarKind::Edge) | Some(VarKind::Other) => true,
-                                        Some(VarKind::List) => r.range.is_some(),
-                                        Some(_) => false,
-                                    };
-                                    if !ok {
-                                        return Err(verr(format!(
-                                            "variable `{v}` used as a relationship but bound to a different type"
-                                        )));
-                                    }
-                                    kinds.insert(v.clone(), VarKind::Edge);
-                                    scope.insert(v.clone());
-                                }
-                            }
-                        }
-                    }
-                    // pass 2: inline property exprs see the full pattern scope
-                    for part in &pat.parts {
-                        let props: &[(String, Expr)] = match part {
-                            PatternPart::Node(n) => &n.props,
-                            PatternPart::Rel(r) => &r.props,
-                        };
-                        for (_, e) in props {
-                            check_vars(e, &scope, "pattern property")?;
-                        }
-                    }
+                    validate_pattern_vars(pat, &mut scope, &mut kinds)?;
                 }
                 if let Some(w) = &m.where_ {
                     if contains_aggregate(w) {
@@ -615,14 +789,60 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                 scope.insert(u.var.clone());
                 kinds.insert(u.var.clone(), VarKind::Other);
             }
+            Clause::Create(c) => {
+                for pat in &c.patterns {
+                    validate_pattern_vars(pat, &mut scope, &mut kinds)?;
+                }
+            }
+            Clause::Merge(c) => {
+                for pat in &c.patterns {
+                    validate_pattern_vars(pat, &mut scope, &mut kinds)?;
+                }
+            }
+            Clause::Set(c) => {
+                for it in &c.items {
+                    let var = set_target_var(&it.target)?;
+                    if !scope.contains(&var) {
+                        return Err(verr(format!("undefined variable `{var}` in SET")));
+                    }
+                    if let Some(k) = kinds.get(&var)
+                        && matches!(
+                            k,
+                            VarKind::List | VarKind::Map | VarKind::Scalar | VarKind::Path
+                        )
+                    {
+                        return Err(verr(format!("cannot set property on `{var}`")));
+                    }
+                    if contains_aggregate(&it.value) {
+                        return Err(verr("aggregation is not allowed in SET"));
+                    }
+                    check_vars(&it.value, &scope, "SET")?;
+                }
+            }
+            Clause::Delete(c) => {
+                for e in &c.exprs {
+                    if contains_aggregate(e) {
+                        return Err(verr("aggregation is not allowed in DELETE"));
+                    }
+                    check_vars(e, &scope, "DELETE")?;
+                }
+            }
             Clause::With(p) | Clause::Return(p) => {
                 let is_with = matches!(clause, Clause::With(_));
-                // duplicate output column names are an error
+                // duplicate output column names are an error; `*` expands
+                // to the incoming scope's variable names
+                let has_star = p.items.iter().any(|e| matches!(e.kind, ExprKind::Star));
                 let cols: Vec<String> = p
                     .items
                     .iter()
                     .zip(&p.aliases)
-                    .map(|(e, a)| a.clone().unwrap_or_else(|| expr_string(e)))
+                    .flat_map(|(e, a)| {
+                        if matches!(e.kind, ExprKind::Star) {
+                            scope.iter().cloned().collect()
+                        } else {
+                            vec![a.clone().unwrap_or_else(|| expr_string(e))]
+                        }
+                    })
                     .collect();
                 let mut seen = BTreeSet::new();
                 for c in &cols {
@@ -630,28 +850,60 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                         return Err(verr(format!("duplicate column name `{c}`")));
                     }
                 }
+                // `*` with nothing in scope is NoVariablesInScope
+                if has_star && scope.is_empty() {
+                    return Err(verr("no variables in scope for *"));
+                }
                 // WITH requires aliases on non-variable expressions
                 if is_with {
                     for (e, a) in p.items.iter().zip(&p.aliases) {
-                        if a.is_none() && !matches!(e.kind, ExprKind::Var(_)) {
+                        if a.is_none() && !matches!(e.kind, ExprKind::Var(_) | ExprKind::Star) {
                             return Err(verr("WITH items must be variables or have an alias"));
                         }
                     }
                 }
                 // projection item vars must be in scope; pattern predicates
                 // are only legal in WHERE clauses (TCK Pattern1 [22],[23])
-                let proj_names: BTreeSet<String> =
-                    proj_bind_names(p).into_iter().flatten().collect();
+                let proj_names: BTreeSet<String> = proj_bind_names(p)
+                    .into_iter()
+                    .flatten()
+                    .chain(if has_star {
+                        scope.iter().cloned().collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    })
+                    .collect();
                 for item in &p.items {
                     if has_pattern_pred(item) {
                         return Err(verr("pattern predicate not allowed in projection"));
                     }
                     check_vars(item, &scope, "projection")?;
                     check_agg_grouping(item, &p.items, &proj_names)?;
+                    // aggregate arguments must be deterministic
+                    // (TCK: count(rand()) -> NonConstantExpression)
+                    let mut calls = Vec::new();
+                    agg_calls(item, &mut calls);
+                    for c in &calls {
+                        if let ExprKind::Call { args, .. } = &c.kind {
+                            for a in args {
+                                if contains_volatile(a) {
+                                    return Err(verr("non-constant expression in aggregation"));
+                                }
+                            }
+                        }
+                    }
                 }
                 // WITH WHERE sees incoming scope plus projected names
                 // (unprojected pre-WITH vars remain visible, TCK WithWhere1).
-                let names: BTreeSet<String> = proj_bind_names(p).into_iter().flatten().collect();
+                let names: BTreeSet<String> = proj_bind_names(p)
+                    .into_iter()
+                    .flatten()
+                    .chain(if has_star {
+                        scope.iter().cloned().collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    })
+                    .collect();
                 if let Some(w) = &p.where_ {
                     if contains_aggregate(w) {
                         return Err(verr("aggregation is not allowed in WITH WHERE"));
@@ -705,11 +957,23 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                             }
                         }
                     } else {
-                        let mut vs = BTreeSet::new();
-                        expr_vars(&o.expr, &mut vs);
-                        for v in vs {
-                            if !ob_scope.contains(&v) {
-                                return Err(verr(format!("undefined variable `{v}` in ORDER BY")));
+                        // Under DISTINCT an ORDER BY expression is also legal
+                        // when it is literally a projected item (TCK
+                        // WithOrderBy2 [24]: `ORDER BY a.name` where the WITH
+                        // projected `a.name AS name`).
+                        let is_projected_item = p.distinct
+                            && p.items.iter().any(|it| {
+                                !contains_aggregate(it) && expr_string(it) == expr_string(&o.expr)
+                            });
+                        if !is_projected_item {
+                            let mut vs = BTreeSet::new();
+                            expr_vars(&o.expr, &mut vs);
+                            for v in vs {
+                                if !ob_scope.contains(&v) {
+                                    return Err(verr(format!(
+                                        "undefined variable `{v}` in ORDER BY"
+                                    )));
+                                }
                             }
                         }
                     }
@@ -722,16 +986,29 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                 // its entity kind, everything else becomes Other (or List).
                 let old_kinds = std::mem::take(&mut kinds);
                 kinds = BTreeMap::new();
+                // `*` re-binds every incoming variable with its old kind
+                if has_star {
+                    for v in &scope {
+                        kinds.insert(
+                            v.clone(),
+                            old_kinds.get(v).copied().unwrap_or(VarKind::Other),
+                        );
+                    }
+                }
                 for (item, bn) in p.items.iter().zip(proj_bind_names(p).iter()) {
+                    if matches!(item.kind, ExprKind::Star) {
+                        continue;
+                    }
                     let Some(nm) = bn else { continue };
                     let k = match &item.kind {
                         ExprKind::Var(v) => old_kinds.get(v).copied().unwrap_or(VarKind::Other),
                         ExprKind::List(_)
                         | ExprKind::ListComp { .. }
                         | ExprKind::PatternComp { .. } => VarKind::List,
-                        ExprKind::Quantifier { .. } | ExprKind::PatternPred { .. } => {
-                            VarKind::Scalar
-                        }
+                        ExprKind::Map(_) => VarKind::Map,
+                        ExprKind::Quantifier { .. }
+                        | ExprKind::PatternPred { .. }
+                        | ExprKind::Param(_) => VarKind::Scalar,
                         ExprKind::Lit(Value::Null) => VarKind::Other,
                         ExprKind::Lit(_) => VarKind::Scalar,
                         _ => VarKind::Other,
@@ -741,6 +1018,139 @@ fn validate(query: &Query) -> Result<(), ExecError> {
                 scope = names;
             }
         }
+    }
+    // UNION parts are independent queries; the whole chain must use one
+    // connector kind and identical column names (TCK Union1/2/3).
+    let mut chain_cols: Vec<Vec<String>> = Vec::new();
+    let mut chain_alls: Vec<bool> = Vec::new();
+    collect_union_chain(query, &pre_scopes, &mut chain_cols, &mut chain_alls)?;
+    if !chain_alls.is_empty() && chain_alls.iter().any(|a| *a != chain_alls[0]) {
+        return Err(verr("cannot mix UNION and UNION ALL"));
+    }
+    if chain_cols.windows(2).any(|w| w[0] != w[1]) {
+        return Err(verr("different columns in union"));
+    }
+    Ok(pre_scopes)
+}
+
+/// Bind/check all variables introduced by one pattern (shared by MATCH,
+/// CREATE and MERGE validation).
+fn validate_pattern_vars(
+    pat: &Pattern,
+    scope: &mut BTreeSet<String>,
+    kinds: &mut BTreeMap<String, VarKind>,
+) -> Result<(), ExecError> {
+    // pass 1: bind all vars + check rel uniqueness
+    if let Some(pv) = &pat.path_var {
+        // VariableAlreadyBound: a path var name must be fresh
+        // in the whole query scope and within this clause.
+        if scope.contains(pv) {
+            return Err(verr(format!("variable `{pv}` is already bound")));
+        }
+        scope.insert(pv.clone());
+        kinds.insert(pv.clone(), VarKind::Path);
+    }
+    let mut rel_vars = BTreeSet::new();
+    for part in &pat.parts {
+        match part {
+            PatternPart::Node(n) => {
+                if let Some(v) = &n.var {
+                    match kinds.get(v) {
+                        None | Some(VarKind::Node) | Some(VarKind::Other) => {
+                            kinds.insert(v.clone(), VarKind::Node);
+                        }
+                        Some(_) => {
+                            return Err(verr(format!(
+                                "variable `{v}` used as a node but bound to a different type"
+                            )));
+                        }
+                    }
+                    scope.insert(v.clone());
+                }
+            }
+            PatternPart::Rel(r) => {
+                if let Some(v) = &r.var {
+                    if !rel_vars.insert(v.clone()) {
+                        return Err(verr(format!(
+                            "relationship `{v}` bound twice in one pattern"
+                        )));
+                    }
+                    // `[rs*]` accepts a list of relationships
+                    let ok = match kinds.get(v) {
+                        None | Some(VarKind::Edge) | Some(VarKind::Other) => true,
+                        Some(VarKind::List) => r.range.is_some(),
+                        Some(_) => false,
+                    };
+                    if !ok {
+                        return Err(verr(format!(
+                            "variable `{v}` used as a relationship but bound to a different type"
+                        )));
+                    }
+                    kinds.insert(v.clone(), VarKind::Edge);
+                    scope.insert(v.clone());
+                }
+            }
+        }
+    }
+    // pass 2: inline property exprs see the full pattern scope
+    for part in &pat.parts {
+        let props: &[(String, Expr)] = match part {
+            PatternPart::Node(n) => &n.props,
+            PatternPart::Rel(r) => &r.props,
+        };
+        for (_, e) in props {
+            check_vars(e, scope, "pattern property")?;
+        }
+    }
+    Ok(())
+}
+
+/// Extract the entity variable from a SET target (`n` or `n.prop`).
+fn set_target_var(target: &Expr) -> Result<String, ExecError> {
+    match &target.kind {
+        ExprKind::Var(v) => Ok(v.clone()),
+        ExprKind::Prop { base, .. } => match &base.kind {
+            ExprKind::Var(v) => Ok(v.clone()),
+            _ => Err(verr("SET target must be a variable or property")),
+        },
+        _ => Err(verr("SET target must be a variable or property")),
+    }
+}
+
+/// Column names produced by a query's final projection. `*` expands against
+/// the scope in effect before that clause.
+fn query_columns(q: &Query, pre_scopes: &[BTreeSet<String>]) -> Vec<String> {
+    let Some(last) = q.clauses.last() else {
+        return Vec::new();
+    };
+    let (p, idx) = match last {
+        Clause::With(p) | Clause::Return(p) => (p, q.clauses.len() - 1),
+        _ => return Vec::new(),
+    };
+    let scope = &pre_scopes[idx];
+    let mut cols = Vec::new();
+    for (e, a) in p.items.iter().zip(&p.aliases) {
+        if matches!(e.kind, ExprKind::Star) {
+            cols.extend(scope.iter().cloned());
+        } else {
+            cols.push(a.clone().unwrap_or_else(|| expr_string(e)));
+        }
+    }
+    cols
+}
+
+/// Walk the UNION spine collecting each part's column names and connector.
+fn collect_union_chain(
+    q: &Query,
+    pre_scopes: &[BTreeSet<String>],
+    cols: &mut Vec<Vec<String>>,
+    alls: &mut Vec<bool>,
+) -> Result<(), ExecError> {
+    cols.push(query_columns(q, pre_scopes));
+    for u in &q.unions {
+        alls.push(u.all);
+        let sub_pre = validate(&u.query)?;
+        collect_union_chain(&u.query, &sub_pre, cols, alls)?;
     }
     Ok(())
 }
@@ -886,9 +1296,18 @@ fn match_first_node(
         None => None,
     };
     let graph = ctx.graph;
+    // Deleted (tombstoned) nodes never match, whether reached by scan or via
+    // an already-bound variable.
+    if let Some(id) = bound_id
+        && graph.is_node_deleted(id)
+    {
+        return Ok(());
+    }
     let candidates: Vec<NodeId> = match bound_id {
         Some(id) => vec![id],
-        None => (0..graph.node_count() as NodeId).collect(),
+        None => (0..graph.node_count() as NodeId)
+            .filter(|id| !graph.is_node_deleted(*id))
+            .collect(),
     };
     for nid in candidates {
         ctx.tick()?;
@@ -1118,6 +1537,9 @@ fn enum_paths(
         if used.contains(&eid) || acc.contains(&eid) {
             continue; // clause-level + path-level uniqueness
         }
+        if graph.is_edge_deleted(eid) {
+            continue; // tombstoned by DELETE
+        }
         let edge = match graph.edge(eid) {
             Some(e) => e,
             None => continue,
@@ -1145,6 +1567,9 @@ fn enum_paths(
                 }
             }
         };
+        if graph.is_node_deleted(other) {
+            continue;
+        }
         if !edge_matches(edge, rp, env, ctx)? {
             continue;
         }
@@ -1215,8 +1640,32 @@ fn exec_unwind(
 fn run_projection(
     table: Vec<Binding>,
     p: &Projection,
+    scope: &BTreeSet<String>,
     ctx: &mut Ctx<'_>,
 ) -> Result<(Vec<Binding>, Vec<String>, Vec<Vec<Value>>, bool), ExecError> {
+    // Expand `*` items into one Var per in-scope variable.
+    let mut expanded;
+    let p = if p.items.iter().any(|e| matches!(e.kind, ExprKind::Star)) {
+        let mut items = Vec::new();
+        let mut aliases = Vec::new();
+        for (e, a) in p.items.iter().zip(&p.aliases) {
+            if matches!(e.kind, ExprKind::Star) {
+                for v in scope {
+                    items.push(Expr::new(ExprKind::Var(v.clone()), e.span));
+                    aliases.push(None);
+                }
+            } else {
+                items.push(e.clone());
+                aliases.push(a.clone());
+            }
+        }
+        expanded = p.clone();
+        expanded.items = items;
+        expanded.aliases = aliases;
+        &expanded
+    } else {
+        p
+    };
     let has_agg = p.items.iter().any(contains_aggregate)
         || p.order_by.iter().any(|o| contains_aggregate(&o.expr));
 
@@ -1426,6 +1875,15 @@ fn collect_non_agg(e: &Expr, out: &mut Vec<Expr>) {
             collect_non_agg(base, out);
             collect_non_agg(idx, out);
         }
+        ExprKind::Slice { base, lower, upper } => {
+            collect_non_agg(base, out);
+            if let Some(l) = lower {
+                collect_non_agg(l, out);
+            }
+            if let Some(u) = upper {
+                collect_non_agg(u, out);
+            }
+        }
         ExprKind::Unary { expr, .. } => collect_non_agg(expr, out),
         ExprKind::Binary { left, right, .. } => {
             collect_non_agg(left, out);
@@ -1504,4 +1962,673 @@ fn cmp_order_keys(a: &[(Value, bool)], b: &[(Value, bool)]) -> std::cmp::Orderin
 
 fn cmp_order_value(a: &Value, b: &Value) -> std::cmp::Ordering {
     eval::cypher_cmp(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Write clauses: CREATE / MERGE / SET / DELETE
+// ---------------------------------------------------------------------------
+
+/// A node referenced by a write pattern: either an existing graph node or a
+/// slot in the row's pending creations.
+#[derive(Clone, Copy)]
+enum NodeRef {
+    Exist(NodeId),
+    New(usize),
+}
+
+#[derive(Clone, Copy)]
+enum EdgeRef {
+    Exist(EdgeId),
+    New(usize),
+}
+
+#[derive(Clone, Copy)]
+struct PathStepRef {
+    edge: Option<EdgeRef>,
+    node: NodeRef,
+}
+
+enum BindTarget {
+    Node(NodeRef),
+    Edge(EdgeRef),
+    Path(Vec<PathStepRef>),
+}
+
+struct NewNodeSpec {
+    labels: BTreeSet<String>,
+    props: BTreeMap<String, Value>,
+}
+
+struct NodePatch {
+    node: NodeRef,
+    labels: BTreeSet<String>,
+    props: BTreeMap<String, Value>,
+}
+
+struct NewEdgeSpec {
+    src: NodeRef,
+    dst: NodeRef,
+    ty: String,
+    props: BTreeMap<String, Value>,
+}
+
+struct EdgePatch {
+    edge: EdgeRef,
+    props: BTreeMap<String, Value>,
+}
+
+/// Everything one row's write clause will do, resolved while the graph is
+/// still borrowed immutably.
+struct RowPlan {
+    new_nodes: Vec<NewNodeSpec>,
+    node_patches: Vec<NodePatch>,
+    new_edges: Vec<NewEdgeSpec>,
+    edge_patches: Vec<EdgePatch>,
+    binds: Vec<(String, BindTarget)>,
+}
+
+impl RowPlan {
+    fn new() -> Self {
+        Self {
+            new_nodes: Vec::new(),
+            node_patches: Vec::new(),
+            new_edges: Vec::new(),
+            edge_patches: Vec::new(),
+            binds: Vec::new(),
+        }
+    }
+}
+
+/// Evaluate a pattern's inline property map; null values are dropped
+/// (Neo4j does not store null properties).
+fn eval_prop_map(
+    props: &[(String, Expr)],
+    env: &Binding,
+    ctx: &mut Ctx<'_>,
+) -> Result<BTreeMap<String, Value>, ExecError> {
+    let mut out = BTreeMap::new();
+    for (k, e) in props {
+        ctx.tick()?;
+        let v = eval(e, env, None, ctx)?;
+        if !v.is_null() {
+            out.insert(k.clone(), v);
+        }
+    }
+    Ok(out)
+}
+
+/// Look up a variable bound earlier in the same write clause's plan
+/// (e.g. the second `a` in `CREATE (a)-[:T]->(a)`).
+fn plan_node_ref(plan: &RowPlan, var: &str) -> Option<NodeRef> {
+    plan.binds.iter().rev().find_map(|(v, t)| {
+        if v == var {
+            match t {
+                BindTarget::Node(r) => Some(*r),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+fn plan_edge_ref(plan: &RowPlan, var: &str) -> Option<EdgeRef> {
+    plan.binds.iter().rev().find_map(|(v, t)| {
+        if v == var {
+            match t {
+                BindTarget::Edge(r) => Some(*r),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+/// Resolve one node pattern part to a NodeRef, recording creations/patches.
+fn resolve_node(
+    np: &NodePat,
+    env: &Binding,
+    plan: &mut RowPlan,
+    ctx: &mut Ctx<'_>,
+) -> Result<NodeRef, ExecError> {
+    let props = eval_prop_map(&np.props, env, ctx)?;
+    let labels: BTreeSet<String> = np.labels.iter().cloned().collect();
+    if let Some(v) = &np.var {
+        // Same-clause reuse: `CREATE (a)-[:T]->(a)` refers to the node
+        // created for the first `a`.
+        if let Some(r) = plan_node_ref(plan, v) {
+            if !labels.is_empty() || !props.is_empty() {
+                plan.node_patches.push(NodePatch {
+                    node: r,
+                    labels,
+                    props,
+                });
+            }
+            return Ok(r);
+        }
+    }
+    // Bound variable: reuse the existing entity (CREATE/MERGE semantics).
+    if let Some(v) = &np.var
+        && let Some(val) = env.get(v)
+    {
+        match val {
+            Value::Node(id) => {
+                if !labels.is_empty() || !props.is_empty() {
+                    plan.node_patches.push(NodePatch {
+                        node: NodeRef::Exist(*id),
+                        labels,
+                        props,
+                    });
+                }
+                return Ok(NodeRef::Exist(*id));
+            }
+            Value::Null => {} // null behaves like unbound: create fresh
+            other => {
+                return Err(verr(format!(
+                    "expected a node, got {}",
+                    eval::type_name(other)
+                )));
+            }
+        }
+    }
+    let nref = NodeRef::New(plan.new_nodes.len());
+    plan.new_nodes.push(NewNodeSpec { labels, props });
+    if let Some(v) = &np.var {
+        plan.binds.push((v.clone(), BindTarget::Node(nref)));
+    }
+    Ok(nref)
+}
+
+/// Resolve one relationship pattern part between already-resolved endpoint
+/// node refs.
+fn resolve_rel(
+    rp: &RelPat,
+    left: NodeRef,
+    right: NodeRef,
+    env: &Binding,
+    plan: &mut RowPlan,
+    ctx: &mut Ctx<'_>,
+) -> Result<EdgeRef, ExecError> {
+    if rp.dir == Dir::Both {
+        return Err(ExecError::Unsupported(
+            "undirected relationships cannot be created".into(),
+        ));
+    }
+    if rp.types.len() > 1 {
+        return Err(ExecError::Unsupported(
+            "multiple relationship types in CREATE/MERGE".into(),
+        ));
+    }
+    let ty = rp.types.first().cloned().unwrap_or_default();
+    let props = eval_prop_map(&rp.props, env, ctx)?;
+    let (src, dst) = match rp.dir {
+        Dir::Out => (left, right),
+        Dir::In => (right, left),
+        Dir::Both => unreachable!(),
+    };
+    if let Some(v) = &rp.var
+        && let Some(r) = plan_edge_ref(plan, v)
+    {
+        if !props.is_empty() {
+            plan.edge_patches.push(EdgePatch { edge: r, props });
+        }
+        return Ok(r);
+    }
+    if let Some(v) = &rp.var
+        && let Some(val) = env.get(v)
+    {
+        match val {
+            Value::Edge(id) => {
+                if !props.is_empty() {
+                    plan.edge_patches.push(EdgePatch {
+                        edge: EdgeRef::Exist(*id),
+                        props,
+                    });
+                }
+                return Ok(EdgeRef::Exist(*id));
+            }
+            Value::Null => {}
+            other => {
+                return Err(verr(format!(
+                    "expected a relationship, got {}",
+                    eval::type_name(other)
+                )));
+            }
+        }
+    }
+    let eref = EdgeRef::New(plan.new_edges.len());
+    plan.new_edges.push(NewEdgeSpec {
+        src,
+        dst,
+        ty,
+        props,
+    });
+    if let Some(v) = &rp.var {
+        plan.binds.push((v.clone(), BindTarget::Edge(eref)));
+    }
+    Ok(eref)
+}
+
+fn resolve_pattern(
+    pat: &Pattern,
+    env: &Binding,
+    plan: &mut RowPlan,
+    ctx: &mut Ctx<'_>,
+) -> Result<(), ExecError> {
+    if pat.parts.is_empty() {
+        return Err(ExecError::Unsupported("empty pattern".into()));
+    }
+    let PatternPart::Node(np0) = &pat.parts[0] else {
+        return Err(ExecError::Unsupported(
+            "pattern must start with a node".into(),
+        ));
+    };
+    let mut nrefs = vec![resolve_node(np0, env, plan, ctx)?];
+    let mut erefs: Vec<EdgeRef> = Vec::new();
+    let mut i = 1;
+    while i < pat.parts.len() {
+        ctx.tick()?;
+        let (PatternPart::Rel(rp), PatternPart::Node(np)) = (&pat.parts[i], &pat.parts[i + 1])
+        else {
+            return Err(ExecError::Unsupported("malformed pattern".into()));
+        };
+        nrefs.push(resolve_node(np, env, plan, ctx)?);
+        erefs.push(resolve_rel(
+            rp,
+            nrefs[nrefs.len() - 2],
+            nrefs[nrefs.len() - 1],
+            env,
+            plan,
+            ctx,
+        )?);
+        i += 2;
+    }
+    if let Some(pv) = &pat.path_var {
+        let mut steps = vec![PathStepRef {
+            edge: None,
+            node: nrefs[0],
+        }];
+        for (j, er) in erefs.iter().enumerate() {
+            steps.push(PathStepRef {
+                edge: Some(*er),
+                node: nrefs[j + 1],
+            });
+        }
+        plan.binds.push((pv.clone(), BindTarget::Path(steps)));
+    }
+    Ok(())
+}
+
+/// Apply a resolved plan to the graph; returns (var, value) bindings to merge
+/// into the row.
+fn apply_plan(plan: RowPlan, graph: &mut Graph) -> Vec<(String, Value)> {
+    // nodes first so edge endpoints resolve
+    let mut node_ids: Vec<NodeId> = Vec::with_capacity(plan.new_nodes.len());
+    for n in &plan.new_nodes {
+        node_ids.push(graph.add_node(n.labels.clone(), n.props.clone()));
+    }
+    let nresolve = |r: NodeRef| -> NodeId {
+        match r {
+            NodeRef::Exist(id) => id,
+            NodeRef::New(i) => node_ids[i],
+        }
+    };
+    for p in &plan.node_patches {
+        let id = nresolve(p.node);
+        if let Some(node) = graph.nodes.get_mut(id as usize) {
+            node.labels.extend(p.labels.iter().cloned());
+            for (k, v) in &p.props {
+                node.props.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let mut edge_ids: Vec<EdgeId> = Vec::with_capacity(plan.new_edges.len());
+    for e in &plan.new_edges {
+        edge_ids.push(graph.add_edge(
+            nresolve(e.src),
+            nresolve(e.dst),
+            e.ty.clone(),
+            e.props.clone(),
+        ));
+    }
+    let eresolve = |r: EdgeRef| -> EdgeId {
+        match r {
+            EdgeRef::Exist(id) => id,
+            EdgeRef::New(i) => edge_ids[i],
+        }
+    };
+    for p in &plan.edge_patches {
+        let id = eresolve(p.edge);
+        if let Some(edge) = graph.edges.get_mut(id as usize) {
+            for (k, v) in &p.props {
+                edge.props.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    plan.binds
+        .into_iter()
+        .map(|(v, t)| {
+            let val = match t {
+                BindTarget::Node(r) => Value::Node(nresolve(r)),
+                BindTarget::Edge(r) => Value::Edge(eresolve(r)),
+                BindTarget::Path(steps) => Value::Path(
+                    steps
+                        .into_iter()
+                        .map(|s| PathStep {
+                            edge: s.edge.map(eresolve),
+                            node: nresolve(s.node),
+                        })
+                        .collect(),
+                ),
+            };
+            (v, val)
+        })
+        .collect()
+}
+
+/// CREATE: every row produces exactly one output row (bindings extended).
+/// Patterns apply sequentially so later patterns can reference entities
+/// created by earlier ones (`CREATE (a {x:1}), (b {y: a.x})`).
+fn exec_create(
+    patterns: &[Pattern],
+    table: Vec<Binding>,
+    graph: &mut Graph,
+    cfg: &ExecConfig,
+    st: &mut ExecState,
+) -> Result<Vec<Binding>, ExecError> {
+    let mut out = Vec::with_capacity(table.len());
+    for row in table {
+        let mut cur = row;
+        for pat in patterns {
+            let plan = {
+                let mut ctx = st.ctx_for(graph, cfg);
+                let mut plan = RowPlan::new();
+                resolve_pattern(pat, &cur, &mut plan, &mut ctx)?;
+                st.sync(&ctx);
+                plan
+            };
+            for (v, val) in apply_plan(plan, graph) {
+                cur.insert(v, val);
+            }
+        }
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+/// MERGE: per row and per pattern, all matches are kept (MERGE behaves like
+/// MATCH when the pattern matches); only zero matches trigger creation.
+fn exec_merge(
+    patterns: &[Pattern],
+    table: Vec<Binding>,
+    graph: &mut Graph,
+    cfg: &ExecConfig,
+    st: &mut ExecState,
+) -> Result<Vec<Binding>, ExecError> {
+    let mut out = Vec::with_capacity(table.len());
+    for row in table {
+        let mut rows = vec![row];
+        for pat in patterns {
+            let mut next: Vec<Binding> = Vec::new();
+            for cur in rows {
+                let mut matches = Vec::new();
+                {
+                    let mut ctx = st.ctx_for(graph, cfg);
+                    match_pattern(pat, cur.clone(), BTreeSet::new(), &mut ctx, &mut matches)?;
+                    st.sync(&ctx);
+                }
+                if matches.is_empty() {
+                    // no match: create the pattern's unbound entities
+                    let plan = {
+                        let mut ctx = st.ctx_for(graph, cfg);
+                        let mut plan = RowPlan::new();
+                        resolve_pattern(pat, &cur, &mut plan, &mut ctx)?;
+                        st.sync(&ctx);
+                        plan
+                    };
+                    let mut b = cur;
+                    for (v, val) in apply_plan(plan, graph) {
+                        b.insert(v, val);
+                    }
+                    next.push(b);
+                } else {
+                    next.extend(matches.into_iter().map(|(b, _)| b));
+                }
+            }
+            rows = next;
+        }
+        out.extend(rows);
+    }
+    Ok(out)
+}
+
+/// One resolved SET mutation against a concrete entity id.
+enum SetMutation {
+    /// `SET n = map` / `SET n += map`: whole-map replace or merge.
+    Entity {
+        node: Option<NodeId>,
+        edge: Option<EdgeId>,
+        merge: bool,
+        map: BTreeMap<String, Value>,
+    },
+    /// `SET n.k = v` / `SET n.k += v`.
+    Prop {
+        node: Option<NodeId>,
+        edge: Option<EdgeId>,
+        key: String,
+        add_eq: bool,
+        value: Value,
+    },
+}
+
+impl SetMutation {
+    fn entity(&self) -> (Option<NodeId>, Option<EdgeId>) {
+        match self {
+            SetMutation::Entity { node, edge, .. } | SetMutation::Prop { node, edge, .. } => {
+                (*node, *edge)
+            }
+        }
+    }
+}
+
+/// Resolve a SET item against one row binding into concrete mutations.
+fn resolve_set_item(
+    item: &SetItem,
+    env: &Binding,
+    ctx: &mut Ctx<'_>,
+) -> Result<Vec<SetMutation>, ExecError> {
+    let var = set_target_var(&item.target)?;
+    let val = env.get(&var).cloned().unwrap_or(Value::Null);
+    let (node, edge) = match val {
+        Value::Node(id) => (Some(id), None),
+        Value::Edge(id) => (None, Some(id)),
+        Value::Null => return Ok(Vec::new()), // SET on null is a no-op
+        other => {
+            return Err(verr(format!(
+                "cannot set property on {}",
+                eval::type_name(&other)
+            )));
+        }
+    };
+    let value = eval(&item.value, env, None, ctx)?;
+    // prop-level target?
+    if let ExprKind::Prop { key, .. } = &item.target.kind {
+        return Ok(vec![SetMutation::Prop {
+            node,
+            edge,
+            key: key.clone(),
+            add_eq: item.op == SetOp::AddEq,
+            value,
+        }]);
+    }
+    // entity-level: value must be a map
+    let Value::Map(map) = value else {
+        return Err(verr(format!(
+            "SET on an entity requires a map, got {}",
+            eval::type_name(&value)
+        )));
+    };
+    Ok(vec![SetMutation::Entity {
+        node,
+        edge,
+        merge: item.op == SetOp::AddEq,
+        map,
+    }])
+}
+
+fn apply_set_mutation(m: &SetMutation, graph: &mut Graph) -> Result<(), ExecError> {
+    let props = match m.entity() {
+        (Some(id), None) => graph
+            .nodes
+            .get_mut(id as usize)
+            .map(|n| &mut n.props)
+            .ok_or_else(|| verr("unknown node"))?,
+        (None, Some(id)) => graph
+            .edges
+            .get_mut(id as usize)
+            .map(|e| &mut e.props)
+            .ok_or_else(|| verr("unknown edge"))?,
+        _ => return Err(verr("invalid SET target")),
+    };
+    match m {
+        SetMutation::Entity { merge, map, .. } => {
+            if !*merge {
+                props.clear();
+            }
+            for (k, v) in map {
+                if v.is_null() {
+                    props.remove(k);
+                } else {
+                    props.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        SetMutation::Prop {
+            key, add_eq, value, ..
+        } => {
+            if *add_eq {
+                // `+=` on a property: lists concatenate, numbers add.
+                let cur = props.get(key).cloned().unwrap_or(Value::Null);
+                let merged = match (&cur, value) {
+                    (Value::List(a), Value::List(b)) => {
+                        let mut l = a.clone();
+                        l.extend(b.iter().cloned());
+                        Value::List(l)
+                    }
+                    (Value::Int(a), Value::Int(b)) => {
+                        Value::Int(a.checked_add(*b).ok_or(EvalError::Overflow)?)
+                    }
+                    (Value::Float(a), Value::Float(b)) => Value::Float(a + b),
+                    (Value::Int(a), Value::Float(b)) => Value::Float(*a as f64 + b),
+                    (Value::Float(a), Value::Int(b)) => Value::Float(a + *b as f64),
+                    _ => {
+                        return Err(verr(format!(
+                            "cannot apply += to {} and {}",
+                            eval::type_name(&cur),
+                            eval::type_name(value)
+                        )));
+                    }
+                };
+                props.insert(key.clone(), merged);
+            } else if value.is_null() {
+                props.remove(key); // SET prop = null removes it
+            } else {
+                props.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn exec_set(
+    items: &[SetItem],
+    table: &[Binding],
+    graph: &mut Graph,
+    cfg: &ExecConfig,
+    st: &mut ExecState,
+) -> Result<(), ExecError> {
+    for b in table {
+        for item in items {
+            let muts = {
+                let mut ctx = st.ctx_for(graph, cfg);
+                let r = resolve_set_item(item, b, &mut ctx)?;
+                st.sync(&ctx);
+                r
+            };
+            for m in &muts {
+                apply_set_mutation(m, graph)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One delete action resolved against a concrete value.
+enum DeleteAction {
+    Node { id: NodeId, detach: bool },
+    Edge { id: EdgeId },
+}
+
+fn resolve_delete_value(
+    v: &Value,
+    detach: bool,
+    graph: &Graph,
+) -> Result<Option<DeleteAction>, ExecError> {
+    match v {
+        Value::Node(id) => {
+            if graph.is_node_deleted(*id) {
+                return Ok(None);
+            }
+            if !detach && !graph.live_incident_edges(*id).is_empty() {
+                return Err(verr(format!(
+                    "node {} still has relationships; use DETACH DELETE",
+                    id
+                )));
+            }
+            Ok(Some(DeleteAction::Node { id: *id, detach }))
+        }
+        Value::Edge(id) => {
+            if graph.is_edge_deleted(*id) {
+                Ok(None)
+            } else {
+                Ok(Some(DeleteAction::Edge { id: *id }))
+            }
+        }
+        Value::Null => Ok(None),
+        other => Err(verr(format!("cannot delete {}", eval::type_name(other)))),
+    }
+}
+
+fn exec_delete(
+    exprs: &[Expr],
+    detach: bool,
+    table: &[Binding],
+    graph: &mut Graph,
+    cfg: &ExecConfig,
+    st: &mut ExecState,
+) -> Result<(), ExecError> {
+    for b in table {
+        for e in exprs {
+            let v = {
+                let mut ctx = st.ctx_for(graph, cfg);
+                let r = eval(e, b, None, &mut ctx)?;
+                st.sync(&ctx);
+                r
+            };
+            if let Some(action) = resolve_delete_value(&v, detach, graph)? {
+                match action {
+                    DeleteAction::Node { id, detach } => {
+                        if detach {
+                            graph.mark_node_deleted_detach(id);
+                        } else {
+                            graph.mark_node_deleted(id);
+                        }
+                    }
+                    DeleteAction::Edge { id } => graph.mark_edge_deleted(id),
+                }
+            }
+        }
+    }
+    Ok(())
 }

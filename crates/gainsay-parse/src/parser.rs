@@ -14,36 +14,37 @@ pub fn parse_query(src: &str) -> Result<Query, ParseError> {
         pos: 0,
         depth: 0,
     };
-    let start = p.cur_span();
-    let mut clauses = Vec::new();
-    loop {
-        p.skip_semis();
-        if p.at_eof() {
-            break;
+    p.parse_query_body(true)
+}
+
+/// Parse a `;`-separated script of statements (graph-setup scripts). Each
+/// statement is a clause sequence that need not end in RETURN/WITH.
+pub fn parse_script(src: &str) -> Result<Vec<Query>, ParseError> {
+    let toks = lex(src)?;
+    let mut queries = Vec::new();
+    let mut chunk: Vec<Token> = Vec::new();
+    for t in toks {
+        if matches!(t.tok, Tok::Semi) {
+            if !chunk.is_empty() {
+                queries.push(parse_chunk(std::mem::take(&mut chunk))?);
+            }
+        } else {
+            chunk.push(t);
         }
-        let clause = p.parse_clause()?;
-        clauses.push(clause);
     }
-    if clauses.is_empty() {
-        return Err(ParseError::empty(start));
+    if !chunk.is_empty() {
+        queries.push(parse_chunk(chunk)?);
     }
-    // A query must end with RETURN or WITH (WITH acts as final projection).
-    match clauses.last() {
-        Some(Clause::Return(_)) | Some(Clause::With(_)) => {}
-        Some(c) => {
-            return Err(ParseError::syntax(
-                c.span(),
-                "RETURN or WITH as final clause",
-                "end of query",
-            ));
-        }
-        None => unreachable!(),
-    }
-    let end = p.prev_span();
-    Ok(Query {
-        clauses,
-        span: Span::new(start.lo, end.hi),
-    })
+    Ok(queries)
+}
+
+fn parse_chunk(toks: Vec<Token>) -> Result<Query, ParseError> {
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        depth: 0,
+    };
+    p.parse_query_body(false)
 }
 
 struct Parser {
@@ -58,6 +59,28 @@ struct Parser {
 /// stack frames; real queries never nest this deep.
 const MAX_EXPR_DEPTH: usize = 64;
 
+/// Which write clause a pattern list belongs to.
+enum WriteKind {
+    Create,
+    Merge,
+}
+
+/// CREATE/MERGE patterns may not use var-length `*` relationship ranges.
+fn reject_varlen(p: &Pattern) -> Result<(), ParseError> {
+    for part in &p.parts {
+        if let PatternPart::Rel(r) = part
+            && r.range.is_some()
+        {
+            return Err(ParseError::syntax(
+                r.span,
+                "fixed-length relationship",
+                "var-length `*` is not allowed in CREATE/MERGE",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Keywords that cannot be used as bare identifiers.
 const RESERVED: &[&str] = &[
     "match", "optional", "where", "return", "with", "unwind", "as", "distinct", "order", "by",
@@ -67,6 +90,62 @@ const RESERVED: &[&str] = &[
 ];
 
 impl Parser {
+    /// Parse one query part: clauses followed by optional UNION continuations.
+    /// `require_projection` demands a final RETURN/WITH (queries, not scripts).
+    fn parse_query_body(&mut self, require_projection: bool) -> Result<Query, ParseError> {
+        let start = self.cur_span();
+        let mut clauses = Vec::new();
+        let mut unions = Vec::new();
+        loop {
+            self.skip_semis();
+            if self.at_eof() {
+                break;
+            }
+            if self.at_kw("UNION") {
+                self.bump();
+                let all = self.eat_kw("ALL");
+                unions.push(UnionPart {
+                    all,
+                    query: Box::new(self.parse_query_body(require_projection)?),
+                });
+                break;
+            }
+            let clause = self.parse_clause()?;
+            clauses.push(clause);
+        }
+        if clauses.is_empty() {
+            return Err(ParseError::empty(start));
+        }
+        // A query must end with RETURN/WITH (projection) or a write clause
+        // (unit result, e.g. `MATCH (n) DELETE n`).
+        if require_projection
+            && !matches!(
+                clauses.last(),
+                Some(
+                    Clause::Return(_)
+                        | Clause::With(_)
+                        | Clause::Create(_)
+                        | Clause::Merge(_)
+                        | Clause::Set(_)
+                        | Clause::Delete(_)
+                )
+            )
+        {
+            let c = clauses.last().unwrap();
+            return Err(ParseError::syntax(
+                c.span(),
+                "RETURN or WITH as final clause",
+                "end of query",
+            ));
+        }
+        let end = self.prev_span();
+        Ok(Query {
+            clauses,
+            unions,
+            span: Span::new(start.lo, end.hi),
+        })
+    }
+
     // ----- token helpers -----
 
     fn cur(&self) -> &Tok {
@@ -200,13 +279,33 @@ impl Parser {
         let start = self.cur_span();
         // Write/admin clauses: recognized but unsupported.
         for kw in [
-            "CREATE", "MERGE", "SET", "DELETE", "REMOVE", "FOREACH", "CALL", "LOAD", "USING",
-            "UNION", "EXPLAIN", "PROFILE",
+            "REMOVE", "FOREACH", "CALL", "LOAD", "USING", "EXPLAIN", "PROFILE",
         ] {
             if self.at_kw(kw) {
                 self.bump();
                 return Err(ParseError::unsupported(start, format!("{kw} clause")));
             }
+        }
+        if self.at_kw("CREATE") {
+            self.bump();
+            return self.parse_write_patterns(start, WriteKind::Create);
+        }
+        if self.at_kw("MERGE") {
+            self.bump();
+            return self.parse_write_patterns(start, WriteKind::Merge);
+        }
+        if self.at_kw("SET") {
+            self.bump();
+            return self.parse_set(start);
+        }
+        if self.at_kw("DETACH") {
+            self.bump();
+            self.expect_kw("DELETE")?;
+            return self.parse_delete(start, true);
+        }
+        if self.at_kw("DELETE") {
+            self.bump();
+            return self.parse_delete(start, false);
         }
         if self.eat_kw("OPTIONAL") {
             self.expect_kw("MATCH")?;
@@ -285,8 +384,19 @@ impl Parser {
                 let rel = self.parse_rel_body()?;
                 self.expect_tok(&Tok::RBracket)?;
                 let dir = if lead_in {
-                    self.expect_tok(&Tok::Dash)?;
-                    Dir::In
+                    match self.cur() {
+                        Tok::Dash => {
+                            self.bump();
+                            Dir::In
+                        }
+                        // `<-[r]->`: arrows on both sides = undirected
+                        // (TCK Match5 [27]).
+                        Tok::Arrow => {
+                            self.bump();
+                            Dir::Both
+                        }
+                        _ => return Err(self.expected("'-' or '->'")),
+                    }
                 } else if matches!(self.cur(), Tok::Arrow) {
                     self.bump();
                     Dir::Out
@@ -489,6 +599,89 @@ impl Parser {
         }))
     }
 
+    // ----- write clauses -----
+
+    fn parse_write_patterns(&mut self, start: Span, kind: WriteKind) -> Result<Clause, ParseError> {
+        let mut patterns = vec![self.parse_pattern()?];
+        reject_varlen(&patterns[0])?;
+        while matches!(self.cur(), Tok::Comma) {
+            self.bump();
+            let p = self.parse_pattern()?;
+            reject_varlen(&p)?;
+            patterns.push(p);
+        }
+        let end = self.prev_span();
+        let span = Span::new(start.lo, end.hi);
+        Ok(match kind {
+            WriteKind::Create => Clause::Create(CreateClause { patterns, span }),
+            WriteKind::Merge => Clause::Merge(MergeClause { patterns, span }),
+        })
+    }
+
+    fn parse_set(&mut self, start: Span) -> Result<Clause, ParseError> {
+        let mut items = Vec::new();
+        loop {
+            let ispan = self.cur_span();
+            // target: `var` or `var.prop`
+            let var = self.ident()?;
+            let target = if matches!(self.cur(), Tok::Dot) {
+                self.bump();
+                let key = self.name()?;
+                Expr::new(
+                    ExprKind::Prop {
+                        base: Box::new(Expr::new(ExprKind::Var(var), ispan)),
+                        key,
+                    },
+                    ispan,
+                )
+            } else {
+                Expr::new(ExprKind::Var(var), ispan)
+            };
+            let op = if matches!(self.cur(), Tok::Eq) {
+                self.bump();
+                SetOp::Set
+            } else if matches!(self.cur(), Tok::Plus) {
+                self.bump();
+                self.expect_tok(&Tok::Eq)?;
+                SetOp::AddEq
+            } else {
+                return Err(self.expected("'=' or '+='"));
+            };
+            let value = self.parse_expr(0)?;
+            let iend = self.prev_span();
+            items.push(SetItem {
+                target,
+                op,
+                value,
+                span: Span::new(ispan.lo, iend.hi),
+            });
+            if matches!(self.cur(), Tok::Comma) {
+                self.bump();
+                continue;
+            }
+            break;
+        }
+        let end = self.prev_span();
+        Ok(Clause::Set(SetClause {
+            items,
+            span: Span::new(start.lo, end.hi),
+        }))
+    }
+
+    fn parse_delete(&mut self, start: Span, detach: bool) -> Result<Clause, ParseError> {
+        let mut exprs = vec![self.parse_expr(0)?];
+        while matches!(self.cur(), Tok::Comma) {
+            self.bump();
+            exprs.push(self.parse_expr(0)?);
+        }
+        let end = self.prev_span();
+        Ok(Clause::Delete(DeleteClause {
+            detach,
+            exprs,
+            span: Span::new(start.lo, end.hi),
+        }))
+    }
+
     // ----- projections -----
 
     fn parse_projection(&mut self, kind: ClauseKind, start: Span) -> Result<Clause, ParseError> {
@@ -496,9 +689,16 @@ impl Parser {
         let mut items = Vec::new();
         let mut aliases = Vec::new();
         loop {
-            // `*` in RETURN/WITH is not in the v1 subset.
+            // `*` expands to all in-scope variables (resolved at exec time)
             if matches!(self.cur(), Tok::Star) {
-                return Err(ParseError::unsupported(self.cur_span(), "star projection"));
+                self.bump();
+                items.push(Expr::new(ExprKind::Star, self.prev_span()));
+                aliases.push(None);
+                if matches!(self.cur(), Tok::Comma) {
+                    self.bump();
+                    continue;
+                }
+                break;
             }
             let expr = self.parse_expr(0)?;
             // optional alias: `AS name` or bare `name` before a clause boundary
@@ -634,12 +834,6 @@ impl Parser {
                 return Err(ParseError::unsupported(
                     self.cur_span(),
                     "regex operator =~",
-                ));
-            }
-            if matches!(self.cur(), Tok::Caret) {
-                return Err(ParseError::unsupported(
-                    self.cur_span(),
-                    "exponent operator ^",
                 ));
             }
             if matches!(self.cur(), Tok::Dollar) {
@@ -803,6 +997,8 @@ impl Parser {
             Tok::Star => Some((InfixKind::Bin(BinOp::Mul), 50, 51)),
             Tok::Slash => Some((InfixKind::Bin(BinOp::Div), 50, 51)),
             Tok::Percent => Some((InfixKind::Bin(BinOp::Mod), 50, 51)),
+            // ^ binds tighter than */%, left-associative, looser than unary minus
+            Tok::Caret => Some((InfixKind::Bin(BinOp::Pow), 60, 61)),
             Tok::Ident(s) => {
                 let l = s.to_ascii_lowercase();
                 match l.as_str() {
@@ -841,9 +1037,6 @@ impl Parser {
 
     fn parse_prefix(&mut self) -> Result<Expr, ParseError> {
         let span = self.cur_span();
-        if matches!(self.cur(), Tok::Dollar) {
-            return Err(ParseError::unsupported(span, "$ parameters"));
-        }
         let mut paren_span = None;
         let kind = match self.cur().clone() {
             Tok::Int(n) => {
@@ -944,7 +1137,38 @@ impl Parser {
                 ExprKind::Var(s)
             }
             Tok::LBrace => {
-                return Err(ParseError::unsupported(span, "map literal"));
+                // map literal `{key: expr, ...}`; keys are idents or strings
+                self.bump();
+                let mut entries = Vec::new();
+                if !matches!(self.cur(), Tok::RBrace) {
+                    loop {
+                        let key = match self.cur() {
+                            Tok::Ident(s) | Tok::BIdent(s) => {
+                                let k = s.clone();
+                                self.bump();
+                                k
+                            }
+                            Tok::Str(s) => {
+                                let k = s.clone();
+                                self.bump();
+                                k
+                            }
+                            _ => return Err(self.expected("map key")),
+                        };
+                        self.expect_tok(&Tok::Colon)?;
+                        let v = self.parse_expr(0)?;
+                        entries.push((key, v));
+                        match self.cur() {
+                            Tok::Comma => {
+                                self.bump();
+                            }
+                            Tok::RBrace => break,
+                            _ => return Err(self.expected("',' or '}'")),
+                        }
+                    }
+                }
+                self.expect_tok(&Tok::RBrace)?;
+                ExprKind::Map(entries)
             }
             Tok::LBracket => {
                 self.bump();
@@ -1055,7 +1279,9 @@ impl Parser {
                         Span::new(span.lo, self.prev_span().hi),
                     ));
                 }
-                let operand = self.parse_expr(55)?;
+                // unary minus binds tighter than ^ (TCK Precedence2 [4]):
+                // `-3 ^ 2` is `(-3) ^ 2`, so the operand excludes ^.
+                let operand = self.parse_expr(61)?;
                 let end = operand.span;
                 return Ok(Expr::new(
                     ExprKind::Unary {
@@ -1064,6 +1290,24 @@ impl Parser {
                     },
                     Span::new(span.lo, end.hi),
                 ));
+            }
+            Tok::Dollar => {
+                // `$name` or `$1` parameter reference
+                self.bump();
+                let name = match self.cur() {
+                    Tok::Ident(s) | Tok::BIdent(s) => {
+                        let n = s.clone();
+                        self.bump();
+                        n
+                    }
+                    Tok::Int(n) => {
+                        let n = n.to_string();
+                        self.bump();
+                        n
+                    }
+                    _ => return Err(self.expected("parameter name")),
+                };
+                ExprKind::Param(name)
             }
             t => return Err(ParseError::syntax(span, "expression", self.tok_desc(&t))),
         };
@@ -1085,19 +1329,40 @@ impl Parser {
                 }
                 Tok::LBracket => {
                     self.bump();
+                    // slice `base[lo..hi]` vs index `base[i]`
+                    let mut lower = None;
                     if matches!(self.cur(), Tok::DotDot) {
-                        return Err(ParseError::unsupported(self.cur_span(), "list slice"));
+                        self.bump(); // consume `..`
+                    } else {
+                        let e = self.parse_expr(0)?;
+                        if matches!(self.cur(), Tok::DotDot) {
+                            lower = Some(e);
+                            self.bump(); // consume `..`
+                        } else {
+                            self.expect_tok(&Tok::RBracket)?;
+                            let end = self.prev_span();
+                            expr = Expr::new(
+                                ExprKind::Index {
+                                    base: Box::new(expr.clone()),
+                                    idx: Box::new(e),
+                                },
+                                Span::new(expr.span.lo, end.hi),
+                            );
+                            continue;
+                        }
                     }
-                    let idx = self.parse_expr(0)?;
-                    if matches!(self.cur(), Tok::DotDot) {
-                        return Err(ParseError::unsupported(self.cur_span(), "list slice"));
-                    }
+                    let upper = if matches!(self.cur(), Tok::RBracket) {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_expr(0)?))
+                    };
                     self.expect_tok(&Tok::RBracket)?;
                     let end = self.prev_span();
                     expr = Expr::new(
-                        ExprKind::Index {
+                        ExprKind::Slice {
                             base: Box::new(expr.clone()),
-                            idx: Box::new(idx),
+                            lower: lower.map(Box::new),
+                            upper,
                         },
                         Span::new(expr.span.lo, end.hi),
                     );
@@ -1172,11 +1437,80 @@ impl Parser {
             "length",
             "nodes",
             "relationships",
+            "abs",
+            "sqrt",
+            "ceil",
+            "floor",
+            "round",
+            "sign",
+            "exp",
+            "log",
+            "log10",
+            "sin",
+            "cos",
+            "tan",
+            "asin",
+            "acos",
+            "atan",
+            "atan2",
+            "sinh",
+            "cosh",
+            "tanh",
+            "degrees",
+            "radians",
+            "pi",
+            "e",
+            "rand",
+            "range",
+            "head",
+            "tail",
+            "last",
+            "keys",
+            "values",
+            "properties",
+            "reverse",
+            "tolower",
+            "toupper",
+            "substring",
+            "split",
+            "replace",
+            "trim",
+            "ltrim",
+            "rtrim",
+            "left",
+            "right",
+            "percentilecont",
+            "percentiledisc",
+            "stdev",
+            "stdevp",
+            "date",
+            "time",
+            "datetime",
+            "localtime",
+            "localdatetime",
+            "duration",
         ];
         if !FUNCS.contains(&lname.as_str()) {
-            return Err(ParseError::unsupported(
+            // Valid openCypher functions we haven't implemented stay
+            // Unsupported (honest skip); anything else is UnknownFunction.
+            const KNOWN_UNSUPPORTED: &[&str] = &[
+                "timestamp",
+                "point",
+                "distance",
+                "randomuuid",
+                "char_length",
+                "character_length",
+            ];
+            if KNOWN_UNSUPPORTED.contains(&lname.as_str()) {
+                return Err(ParseError::unsupported(
+                    call_span,
+                    format!("function {name}()"),
+                ));
+            }
+            return Err(ParseError::syntax(
                 call_span,
-                format!("function {name}()"),
+                "function call",
+                format!("unknown function {name}()"),
             ));
         }
         if star && lname != "count" {
