@@ -1,0 +1,1035 @@
+//! Recursive-descent + Pratt parser for the Gainsay Cypher subset.
+#![forbid(unsafe_code)]
+
+use crate::ast::*;
+use crate::error::ParseError;
+use crate::lexer::{Tok, Token, lex};
+use gainsay_graph::Value;
+
+/// Parse a complete query. The final clause must be RETURN or WITH.
+pub fn parse_query(src: &str) -> Result<Query, ParseError> {
+    let toks = lex(src)?;
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        depth: 0,
+    };
+    let start = p.cur_span();
+    let mut clauses = Vec::new();
+    loop {
+        p.skip_semis();
+        if p.at_eof() {
+            break;
+        }
+        let clause = p.parse_clause()?;
+        clauses.push(clause);
+    }
+    if clauses.is_empty() {
+        return Err(ParseError::empty(start));
+    }
+    // A query must end with RETURN or WITH (WITH acts as final projection).
+    match clauses.last() {
+        Some(Clause::Return(_)) | Some(Clause::With(_)) => {}
+        Some(c) => {
+            return Err(ParseError::syntax(
+                c.span(),
+                "RETURN or WITH as final clause",
+                "end of query",
+            ));
+        }
+        None => unreachable!(),
+    }
+    let end = p.prev_span();
+    Ok(Query {
+        clauses,
+        span: Span::new(start.lo, end.hi),
+    })
+}
+
+struct Parser {
+    toks: Vec<Token>,
+    pos: usize,
+    /// Recursion depth guard for nested expressions (parens, unary, CASE,
+    /// lists, call args). Prevents stack overflow on adversarial input.
+    depth: usize,
+}
+
+/// Maximum expression nesting depth. Kept low because debug builds use large
+/// stack frames; real queries never nest this deep.
+const MAX_EXPR_DEPTH: usize = 64;
+
+/// Keywords that cannot be used as bare identifiers.
+const RESERVED: &[&str] = &[
+    "match", "optional", "where", "return", "with", "unwind", "as", "distinct", "order", "by",
+    "skip", "limit", "asc", "desc", "and", "or", "xor", "not", "in", "is", "case", "when", "then",
+    "else", "end", "create", "merge", "set", "delete", "remove", "foreach", "call", "yield",
+    "union", "all", "using", "load", "csv", "start", "commit", "periodic", "explain", "profile",
+    "require",
+];
+
+impl Parser {
+    // ----- token helpers -----
+
+    fn cur(&self) -> &Tok {
+        &self.toks[self.pos.min(self.toks.len() - 1)].tok
+    }
+
+    fn cur_span(&self) -> Span {
+        self.toks[self.pos.min(self.toks.len() - 1)].span
+    }
+
+    fn prev_span(&self) -> Span {
+        self.toks[self.pos.saturating_sub(1).min(self.toks.len() - 1)].span
+    }
+
+    fn at_eof(&self) -> bool {
+        matches!(self.cur(), Tok::Eof)
+    }
+
+    fn bump(&mut self) -> Tok {
+        let t = self.cur().clone();
+        if self.pos < self.toks.len() - 1 {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn at_kw(&self, kw: &str) -> bool {
+        matches!(self.cur(), Tok::Ident(s) if s.eq_ignore_ascii_case(kw))
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.at_kw(kw) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<(), ParseError> {
+        if self.eat_kw(kw) {
+            Ok(())
+        } else {
+            Err(self.expected(kw))
+        }
+    }
+
+    fn expected(&self, what: impl Into<String>) -> ParseError {
+        ParseError::syntax(self.cur_span(), what, self.tok_desc(self.cur()))
+    }
+
+    fn tok_desc(&self, t: &Tok) -> String {
+        match t {
+            Tok::Ident(s) => format!("'{s}'"),
+            Tok::BIdent(s) => format!("`{s}`"),
+            Tok::Str(s) => format!("'{s}'"),
+            Tok::Int(i) => i.to_string(),
+            Tok::Float(f) => f.to_string(),
+            Tok::Eof => "end of input".into(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn expect_tok(&mut self, want: &Tok) -> Result<(), ParseError> {
+        if std::mem::discriminant(self.cur()) == std::mem::discriminant(want) {
+            self.bump();
+            Ok(())
+        } else {
+            Err(self.expected(format!("{want:?}")))
+        }
+    }
+
+    /// Consume an identifier (plain or backtick), rejecting reserved words.
+    fn ident(&mut self) -> Result<String, ParseError> {
+        let span = self.cur_span();
+        let name = match self.bump() {
+            Tok::Ident(s) | Tok::BIdent(s) => s,
+            t => return Err(ParseError::syntax(span, "identifier", self.tok_desc(&t))),
+        };
+        if RESERVED.contains(&name.to_ascii_lowercase().as_str()) {
+            return Err(ParseError::syntax(
+                span,
+                "non-reserved identifier",
+                format!("reserved word '{name}'"),
+            ));
+        }
+        Ok(name)
+    }
+
+    /// Identifier for positions where keywords are tolerated as names
+    /// (labels, rel types, prop keys).
+    fn name(&mut self) -> Result<String, ParseError> {
+        let span = self.cur_span();
+        match self.bump() {
+            Tok::Ident(s) | Tok::BIdent(s) | Tok::Str(s) => Ok(s),
+            t => Err(ParseError::syntax(span, "name", self.tok_desc(&t))),
+        }
+    }
+
+    fn skip_semis(&mut self) {
+        while matches!(self.cur(), Tok::Semi) {
+            self.bump();
+        }
+    }
+
+    // ----- clauses -----
+
+    fn parse_clause(&mut self) -> Result<Clause, ParseError> {
+        let start = self.cur_span();
+        // Write/admin clauses: recognized but unsupported.
+        for kw in [
+            "CREATE", "MERGE", "SET", "DELETE", "REMOVE", "FOREACH", "CALL", "LOAD", "USING",
+            "UNION", "EXPLAIN", "PROFILE",
+        ] {
+            if self.at_kw(kw) {
+                self.bump();
+                return Err(ParseError::unsupported(start, format!("{kw} clause")));
+            }
+        }
+        if self.eat_kw("OPTIONAL") {
+            self.expect_kw("MATCH")?;
+            return self.finish_match(true, start);
+        }
+        if self.at_kw("MATCH") {
+            self.bump();
+            return self.finish_match(false, start);
+        }
+        if self.at_kw("WITH") {
+            self.bump();
+            return self.parse_projection(ClauseKind::With, start);
+        }
+        if self.at_kw("RETURN") {
+            self.bump();
+            return self.parse_projection(ClauseKind::Return, start);
+        }
+        if self.at_kw("UNWIND") {
+            self.bump();
+            return self.parse_unwind(start);
+        }
+        Err(self.expected("MATCH, OPTIONAL MATCH, WITH, RETURN or UNWIND"))
+    }
+
+    fn finish_match(&mut self, optional: bool, start: Span) -> Result<Clause, ParseError> {
+        // MATCH was already consumed (or OPTIONAL MATCH).
+        let mut patterns = vec![self.parse_pattern()?];
+        while matches!(self.cur(), Tok::Comma) {
+            self.bump();
+            patterns.push(self.parse_pattern()?);
+        }
+        let where_ = if self.eat_kw("WHERE") {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        let end = self.prev_span();
+        Ok(Clause::Match(MatchClause {
+            optional,
+            patterns,
+            where_,
+            span: Span::new(start.lo, end.hi),
+        }))
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
+        let start = self.cur_span();
+        // optional path variable: `p = (a)-->(b)`
+        let path_var = if matches!(self.cur(), Tok::Ident(_) | Tok::BIdent(_))
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Eq))
+        {
+            let v = self.ident()?;
+            self.bump(); // =
+            Some(v)
+        } else {
+            None
+        };
+        let mut parts = vec![PatternPart::Node(self.parse_node_pat()?)];
+        loop {
+            // leading token: '-' (out/both) or '<-' (in)
+            let lead_span = self.cur_span();
+            let lead_in = match self.cur() {
+                Tok::Dash => {
+                    self.bump();
+                    false
+                }
+                Tok::LeftArrow => {
+                    self.bump();
+                    true
+                }
+                _ => break,
+            };
+            if matches!(self.cur(), Tok::LBracket) {
+                // typed relationship: [var:Types*range {props}]
+                self.bump();
+                let rel = self.parse_rel_body()?;
+                self.expect_tok(&Tok::RBracket)?;
+                let dir = if lead_in {
+                    self.expect_tok(&Tok::Dash)?;
+                    Dir::In
+                } else if matches!(self.cur(), Tok::Arrow) {
+                    self.bump();
+                    Dir::Out
+                } else if matches!(self.cur(), Tok::Dash) {
+                    self.bump();
+                    Dir::Both
+                } else {
+                    return Err(self.expected("'->' or '-'"));
+                };
+                parts.push(PatternPart::Rel(RelPat { dir, ..rel }));
+            } else {
+                // untyped relationship: -->, --, <--
+                let dir = if lead_in {
+                    self.expect_tok(&Tok::Dash)?;
+                    Dir::In
+                } else {
+                    match self.cur() {
+                        Tok::Arrow => {
+                            self.bump();
+                            Dir::Out
+                        }
+                        Tok::Dash => {
+                            self.bump();
+                            Dir::Both
+                        }
+                        _ => return Err(self.expected("'->' or '-'")),
+                    }
+                };
+                parts.push(PatternPart::Rel(RelPat {
+                    var: None,
+                    types: Vec::new(),
+                    range: None,
+                    props: Vec::new(),
+                    dir,
+                    span: Span::new(lead_span.lo, self.prev_span().hi),
+                }));
+            }
+            parts.push(PatternPart::Node(self.parse_node_pat()?));
+        }
+        let end = self.prev_span();
+        Ok(Pattern {
+            path_var,
+            parts,
+            span: Span::new(start.lo, end.hi),
+        })
+    }
+
+    fn parse_node_pat(&mut self) -> Result<NodePat, ParseError> {
+        let start = self.cur_span();
+        self.expect_tok(&Tok::LParen)?;
+        let var = match self.cur() {
+            Tok::Ident(_) | Tok::BIdent(_) => Some(self.ident()?),
+            _ => None,
+        };
+        let mut labels = Vec::new();
+        while matches!(self.cur(), Tok::Colon) {
+            self.bump();
+            labels.push(self.name()?);
+        }
+        let props = if matches!(self.cur(), Tok::LBrace) {
+            self.parse_prop_map()?
+        } else {
+            Vec::new()
+        };
+        self.expect_tok(&Tok::RParen)?;
+        let end = self.prev_span();
+        Ok(NodePat {
+            var,
+            labels,
+            props,
+            span: Span::new(start.lo, end.hi),
+        })
+    }
+
+    /// Parse `[ var? :Type(|Type)* range? props? ]` contents (inside brackets).
+    fn parse_rel_body(&mut self) -> Result<RelPat, ParseError> {
+        let start = self.cur_span();
+        let var = match self.cur() {
+            Tok::Ident(_) | Tok::BIdent(_) => Some(self.ident()?),
+            _ => None,
+        };
+        let mut types = Vec::new();
+        if matches!(self.cur(), Tok::Colon) {
+            self.bump();
+            types.push(self.name()?);
+            while matches!(self.cur(), Tok::Pipe) {
+                self.bump();
+                types.push(self.name()?);
+            }
+        }
+        let range = if matches!(self.cur(), Tok::Star) {
+            Some(self.parse_range()?)
+        } else {
+            None
+        };
+        let props = if matches!(self.cur(), Tok::LBrace) {
+            self.parse_prop_map()?
+        } else {
+            Vec::new()
+        };
+        let end = self.prev_span();
+        Ok(RelPat {
+            var,
+            types,
+            range,
+            props,
+            dir: Dir::Out, // patched by caller
+            span: Span::new(start.lo, end.hi),
+        })
+    }
+
+    /// Parse `* [int] ['..' [int]]` after the `*` was peeked (not consumed).
+    fn parse_range(&mut self) -> Result<(u64, Option<u64>), ParseError> {
+        self.expect_tok(&Tok::Star)?;
+        // forms: * | *n | *n..m | *n.. | *..m | *..
+        let mut min = 0u64;
+        let mut saw_int = false;
+        if let Tok::Int(n) = self.cur() {
+            if *n < 0 {
+                return Err(self.expected("non-negative integer"));
+            }
+            min = *n as u64;
+            saw_int = true;
+            self.bump();
+        }
+        if matches!(self.cur(), Tok::DotDot) {
+            self.bump();
+            if let Tok::Int(n) = self.cur() {
+                if *n < 0 {
+                    return Err(self.expected("non-negative integer"));
+                }
+                let max = *n as u64;
+                self.bump();
+                if max < min {
+                    return Err(ParseError::syntax(
+                        self.prev_span(),
+                        "range max >= min",
+                        format!("{max} < {min}"),
+                    ));
+                }
+                return Ok((min, Some(max)));
+            }
+            // `*n..` or `*..` : unbounded
+            return Ok((min, None));
+        }
+        if saw_int {
+            // `*n` means exactly n
+            return Ok((min, Some(min)));
+        }
+        // bare `*`
+        Ok((0, None))
+    }
+
+    /// Parse `{ key: expr, ... }` inside a pattern.
+    fn parse_prop_map(&mut self) -> Result<Vec<(String, Expr)>, ParseError> {
+        self.expect_tok(&Tok::LBrace)?;
+        let mut out = Vec::new();
+        if matches!(self.cur(), Tok::RBrace) {
+            self.bump();
+            return Ok(out);
+        }
+        loop {
+            let key = self.name()?;
+            self.expect_tok(&Tok::Colon)?;
+            let val = self.parse_expr(0)?;
+            out.push((key, val));
+            match self.cur() {
+                Tok::Comma => {
+                    self.bump();
+                }
+                Tok::RBrace => {
+                    self.bump();
+                    break;
+                }
+                _ => return Err(self.expected("',' or '}'")),
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_unwind(&mut self, start: Span) -> Result<Clause, ParseError> {
+        let expr = self.parse_expr(0)?;
+        self.expect_kw("AS")?;
+        let var = self.ident()?;
+        let end = self.prev_span();
+        Ok(Clause::Unwind(UnwindClause {
+            expr,
+            var,
+            span: Span::new(start.lo, end.hi),
+        }))
+    }
+
+    // ----- projections -----
+
+    fn parse_projection(&mut self, kind: ClauseKind, start: Span) -> Result<Clause, ParseError> {
+        let distinct = self.eat_kw("DISTINCT");
+        let mut items = Vec::new();
+        let mut aliases = Vec::new();
+        loop {
+            // `*` in RETURN/WITH is not in the v1 subset.
+            if matches!(self.cur(), Tok::Star) {
+                return Err(ParseError::unsupported(self.cur_span(), "star projection"));
+            }
+            let expr = self.parse_expr(0)?;
+            // optional alias: `AS name` or bare `name` before a clause boundary
+            let alias = if self.eat_kw("AS") {
+                Some(self.ident()?)
+            } else {
+                self.bare_alias()
+            };
+            items.push(expr);
+            aliases.push(alias);
+            if matches!(self.cur(), Tok::Comma) {
+                self.bump();
+                continue;
+            }
+            break;
+        }
+        // WITH allows WHERE here; RETURN does not.
+        let where_ = if kind == ClauseKind::With && self.eat_kw("WHERE") {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        if kind == ClauseKind::Return && self.at_kw("WHERE") {
+            return Err(self.expected("ORDER BY, SKIP, LIMIT or end of RETURN"));
+        }
+        let mut order_by = Vec::new();
+        if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            loop {
+                let e = self.parse_expr(0)?;
+                let desc = if self.eat_kw("DESC") {
+                    true
+                } else {
+                    self.eat_kw("ASC");
+                    false
+                };
+                order_by.push(OrderItem { expr: e, desc });
+                if matches!(self.cur(), Tok::Comma) {
+                    self.bump();
+                    continue;
+                }
+                break;
+            }
+        }
+        let skip = if self.eat_kw("SKIP") {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        let limit = if self.eat_kw("LIMIT") {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+        let end = self.prev_span();
+        let p = Projection {
+            items,
+            aliases,
+            distinct,
+            where_,
+            order_by,
+            skip,
+            limit,
+            span: Span::new(start.lo, end.hi),
+        };
+        Ok(match kind {
+            ClauseKind::With => Clause::With(p),
+            ClauseKind::Return => Clause::Return(p),
+        })
+    }
+
+    /// Bare alias: an identifier immediately followed by a clause boundary.
+    /// Ambiguous cases (e.g. `RETURN n name WITH ...`) are rejected rather
+    /// than guessed - users can always write `AS`.
+    fn bare_alias(&mut self) -> Option<String> {
+        let is_ident = matches!(self.cur(), Tok::Ident(_) | Tok::BIdent(_));
+        if !is_ident {
+            return None;
+        }
+        // Look at the token AFTER the identifier.
+        let next_idx = self.pos + 1;
+        let next = self.toks.get(next_idx).map(|t| &t.tok).unwrap_or(&Tok::Eof);
+        let boundary = matches!(next, Tok::Comma | Tok::Semi | Tok::Eof)
+            || matches!(next, Tok::Ident(s) if {
+                let l = s.to_ascii_lowercase();
+                ["where", "order", "skip", "limit", "with", "return", "match", "unwind"]
+                    .contains(&l.as_str())
+            });
+        if boundary {
+            // Check reserved BEFORE consuming: a reserved word here is not an
+            // alias (e.g. `RETURN n ORDER BY x` - ORDER is a keyword).
+            let reserved = match self.cur() {
+                Tok::Ident(s) | Tok::BIdent(s) => {
+                    RESERVED.contains(&s.to_ascii_lowercase().as_str())
+                }
+                _ => false,
+            };
+            if reserved {
+                return None;
+            }
+            if let Tok::Ident(s) | Tok::BIdent(s) = self.bump() {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    // ----- expressions (Pratt) -----
+
+    fn parse_expr(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
+        self.depth += 1;
+        if self.depth > MAX_EXPR_DEPTH {
+            self.depth -= 1;
+            return Err(ParseError::syntax(
+                self.cur_span(),
+                "expression",
+                "nesting too deep",
+            ));
+        }
+        let r = self.parse_expr_inner(min_bp);
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_expr_inner(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
+        let mut left = self.parse_prefix()?;
+        loop {
+            if matches!(self.cur(), Tok::Tilde) {
+                return Err(ParseError::unsupported(
+                    self.cur_span(),
+                    "regex operator =~",
+                ));
+            }
+            if matches!(self.cur(), Tok::Caret) {
+                return Err(ParseError::unsupported(
+                    self.cur_span(),
+                    "exponent operator ^",
+                ));
+            }
+            if matches!(self.cur(), Tok::Dollar) {
+                return Err(ParseError::unsupported(self.cur_span(), "$ parameters"));
+            }
+            // IS [NOT] NULL: binds tighter than comparisons (bp 35), looser
+            // than additive (40), so `a = b IS NULL` is `a = (b IS NULL)`.
+            if self.at_kw("IS") {
+                if 35 < min_bp {
+                    break;
+                }
+                self.bump(); // IS
+                let negated = self.eat_kw("NOT");
+                if !self.eat_kw("NULL") {
+                    return Err(self.expected("NULL after IS [NOT]"));
+                }
+                let end = self.prev_span();
+                let llo = left.span.lo;
+                left = Expr::new(
+                    ExprKind::IsNull {
+                        expr: Box::new(left),
+                        negated,
+                    },
+                    Span::new(llo, end.hi),
+                );
+                continue;
+            }
+            // `a NOT IN b`
+            if self.at_kw("NOT")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Ident(s)) if s.eq_ignore_ascii_case("in"))
+            {
+                if 30 < min_bp {
+                    break;
+                }
+                self.bump(); // NOT
+                self.bump(); // IN
+                let right = self.parse_expr(31)?;
+                let end = right.span;
+                let llo = left.span.lo;
+                left = Expr::new(
+                    ExprKind::In {
+                        expr: Box::new(left),
+                        list: Box::new(right),
+                        negated: true,
+                    },
+                    Span::new(llo, end.hi),
+                );
+                continue;
+            }
+            let Some((kind_maker, lbp, rbp)) = self.infix() else {
+                break;
+            };
+            if lbp < min_bp {
+                break;
+            }
+            self.bump();
+            // multi-token infix: consume second keyword
+            let kind = match kind_maker {
+                InfixKind::StrPred(op, _) => {
+                    // already consumed first word (STARTS/ENDS); consume WITH or nothing
+                    match op {
+                        StrPredOp::StartsWith | StrPredOp::EndsWith => {
+                            self.expect_kw("WITH")?;
+                        }
+                        StrPredOp::Contains => {}
+                    }
+                    InfixKind::StrPred(op, false)
+                }
+                k => k,
+            };
+            let llo = left.span.lo;
+            match kind {
+                InfixKind::Bin(op) => {
+                    let right = self.parse_expr(rbp)?;
+                    let end = right.span;
+                    left = Expr::new(
+                        ExprKind::Binary {
+                            op,
+                            left: Box::new(left),
+                            right: Box::new(right),
+                        },
+                        Span::new(llo, end.hi),
+                    );
+                }
+                InfixKind::StrPred(op, negated) => {
+                    let right = self.parse_expr(rbp)?;
+                    let end = right.span;
+                    left = Expr::new(
+                        ExprKind::StrPred {
+                            op,
+                            expr: Box::new(left),
+                            pattern: Box::new(right),
+                            negated,
+                        },
+                        Span::new(llo, end.hi),
+                    );
+                }
+                InfixKind::In(negated) => {
+                    let right = self.parse_expr(rbp)?;
+                    let end = right.span;
+                    left = Expr::new(
+                        ExprKind::In {
+                            expr: Box::new(left),
+                            list: Box::new(right),
+                            negated,
+                        },
+                        Span::new(llo, end.hi),
+                    );
+                }
+            }
+        }
+        Ok(left)
+    }
+
+    /// Detect an infix operator at the current position.
+    /// Returns (kind, left_bp, right_bp).
+    fn infix(&self) -> Option<(InfixKind, u8, u8)> {
+        match self.cur() {
+            Tok::Eq => Some((InfixKind::Bin(BinOp::Eq), 30, 31)),
+            Tok::Ne => Some((InfixKind::Bin(BinOp::Ne), 30, 31)),
+            Tok::Lt => Some((InfixKind::Bin(BinOp::Lt), 30, 31)),
+            Tok::Le => Some((InfixKind::Bin(BinOp::Le), 30, 31)),
+            Tok::Gt => Some((InfixKind::Bin(BinOp::Gt), 30, 31)),
+            Tok::Ge => Some((InfixKind::Bin(BinOp::Ge), 30, 31)),
+            Tok::Plus => Some((InfixKind::Bin(BinOp::Add), 40, 41)),
+            Tok::Dash => Some((InfixKind::Bin(BinOp::Sub), 40, 41)),
+            Tok::Star => Some((InfixKind::Bin(BinOp::Mul), 50, 51)),
+            Tok::Slash => Some((InfixKind::Bin(BinOp::Div), 50, 51)),
+            Tok::Percent => Some((InfixKind::Bin(BinOp::Mod), 50, 51)),
+            Tok::Ident(s) => {
+                let l = s.to_ascii_lowercase();
+                match l.as_str() {
+                    "and" => Some((InfixKind::Bin(BinOp::And), 20, 21)),
+                    "xor" => Some((InfixKind::Bin(BinOp::Xor), 15, 16)),
+                    "or" => Some((InfixKind::Bin(BinOp::Or), 10, 11)),
+                    "in" => Some((InfixKind::In(false), 30, 31)),
+                    "starts" => {
+                        if self.next_is_kw("with") {
+                            Some((InfixKind::StrPred(StrPredOp::StartsWith, false), 30, 31))
+                        } else {
+                            None
+                        }
+                    }
+                    "ends" => {
+                        if self.next_is_kw("with") {
+                            Some((InfixKind::StrPred(StrPredOp::EndsWith, false), 30, 31))
+                        } else {
+                            None
+                        }
+                    }
+                    "contains" => Some((InfixKind::StrPred(StrPredOp::Contains, false), 30, 31)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn next_is_kw(&self, kw: &str) -> bool {
+        matches!(
+            self.toks.get(self.pos + 1).map(|t| &t.tok),
+            Some(Tok::Ident(s)) if s.eq_ignore_ascii_case(kw)
+        )
+    }
+
+    fn parse_prefix(&mut self) -> Result<Expr, ParseError> {
+        let span = self.cur_span();
+        if matches!(self.cur(), Tok::Dollar) {
+            return Err(ParseError::unsupported(span, "$ parameters"));
+        }
+        let mut paren_span = None;
+        let kind = match self.cur().clone() {
+            Tok::Int(n) => {
+                self.bump();
+                ExprKind::Lit(Value::Int(n))
+            }
+            Tok::Float(f) => {
+                self.bump();
+                ExprKind::Lit(Value::Float(f))
+            }
+            Tok::Str(s) => {
+                self.bump();
+                ExprKind::Lit(Value::Str(s))
+            }
+            Tok::Ident(s) => {
+                let l = s.to_ascii_lowercase();
+                match l.as_str() {
+                    "true" => {
+                        self.bump();
+                        ExprKind::Lit(Value::Bool(true))
+                    }
+                    "false" => {
+                        self.bump();
+                        ExprKind::Lit(Value::Bool(false))
+                    }
+                    "null" => {
+                        self.bump();
+                        ExprKind::Lit(Value::Null)
+                    }
+                    "not" => {
+                        self.bump();
+                        let operand = self.parse_expr(25)?;
+                        let end = operand.span;
+                        return Ok(Expr::new(
+                            ExprKind::Unary {
+                                op: UnOp::Not,
+                                expr: Box::new(operand),
+                            },
+                            Span::new(span.lo, end.hi),
+                        ));
+                    }
+                    "case" => return self.parse_case(span),
+                    "exists" => {
+                        return Err(ParseError::unsupported(span, "exists()"));
+                    }
+                    _ => {
+                        if RESERVED.contains(&l.as_str()) {
+                            return Err(ParseError::syntax(
+                                span,
+                                "expression",
+                                format!("reserved word '{s}'"),
+                            ));
+                        }
+                        self.bump();
+                        // function call?
+                        if matches!(self.cur(), Tok::LParen) {
+                            self.parse_call(s)?
+                        } else {
+                            ExprKind::Var(s)
+                        }
+                    }
+                }
+            }
+            Tok::BIdent(s) => {
+                self.bump();
+                ExprKind::Var(s)
+            }
+            Tok::LBracket => {
+                self.bump();
+                let mut items = Vec::new();
+                if !matches!(self.cur(), Tok::RBracket) {
+                    loop {
+                        items.push(self.parse_expr(0)?);
+                        match self.cur() {
+                            Tok::Comma => {
+                                self.bump();
+                            }
+                            Tok::RBracket => break,
+                            _ => return Err(self.expected("',' or ']'")),
+                        }
+                    }
+                }
+                self.expect_tok(&Tok::RBracket)?;
+                ExprKind::List(items)
+            }
+            Tok::LParen => {
+                self.bump();
+                let e = self.parse_expr(0)?;
+                self.expect_tok(&Tok::RParen)?;
+                paren_span = Some(Span::new(span.lo, self.prev_span().hi));
+                e.kind // fall through to postfix (.prop, [index])
+            }
+            Tok::Dash => {
+                self.bump();
+                let operand = self.parse_expr(55)?;
+                let end = operand.span;
+                return Ok(Expr::new(
+                    ExprKind::Unary {
+                        op: UnOp::Neg,
+                        expr: Box::new(operand),
+                    },
+                    Span::new(span.lo, end.hi),
+                ));
+            }
+            t => return Err(ParseError::syntax(span, "expression", self.tok_desc(&t))),
+        };
+        // postfix: .prop and [index]
+        let mut expr = Expr::new(kind, paren_span.unwrap_or(span));
+        loop {
+            match self.cur() {
+                Tok::Dot => {
+                    self.bump();
+                    let key = self.name()?;
+                    let end = self.prev_span();
+                    expr = Expr::new(
+                        ExprKind::Prop {
+                            base: Box::new(expr.clone()),
+                            key,
+                        },
+                        Span::new(expr.span.lo, end.hi),
+                    );
+                }
+                Tok::LBracket => {
+                    self.bump();
+                    let idx = self.parse_expr(0)?;
+                    self.expect_tok(&Tok::RBracket)?;
+                    let end = self.prev_span();
+                    expr = Expr::new(
+                        ExprKind::Index {
+                            base: Box::new(expr.clone()),
+                            idx: Box::new(idx),
+                        },
+                        Span::new(expr.span.lo, end.hi),
+                    );
+                }
+                _ => break,
+            }
+        }
+        // fix span: expr.span was `span` (start only) - rebuild hi from last token
+        let hi = self.prev_span().hi;
+        if expr.span.hi == span.hi && hi > span.hi {
+            expr.span.hi = hi;
+        }
+        Ok(expr)
+    }
+
+    fn parse_call(&mut self, name: String) -> Result<ExprKind, ParseError> {
+        // cur is '('
+        let call_span = self.cur_span();
+        self.bump(); // (
+        let distinct = self.eat_kw("DISTINCT");
+        let mut args = Vec::new();
+        let mut star = false;
+        if matches!(self.cur(), Tok::Star) {
+            self.bump();
+            star = true;
+        } else if !matches!(self.cur(), Tok::RParen) {
+            loop {
+                args.push(self.parse_expr(0)?);
+                match self.cur() {
+                    Tok::Comma => {
+                        self.bump();
+                    }
+                    Tok::RParen => break,
+                    _ => return Err(self.expected("',' or ')'")),
+                }
+            }
+        }
+        self.expect_tok(&Tok::RParen)?;
+        let lname = name.to_ascii_lowercase();
+        const FUNCS: &[&str] = &[
+            "count",
+            "sum",
+            "avg",
+            "min",
+            "max",
+            "collect",
+            "size",
+            "coalesce",
+            "tointeger",
+            "tofloat",
+            "tostring",
+            "id",
+            "labels",
+            "type",
+            "length",
+            "nodes",
+            "relationships",
+        ];
+        if !FUNCS.contains(&lname.as_str()) {
+            return Err(ParseError::unsupported(
+                call_span,
+                format!("function {name}()"),
+            ));
+        }
+        if star && lname != "count" {
+            return Err(ParseError::unsupported(call_span, "star argument"));
+        }
+        if distinct && !["count", "sum", "avg", "min", "max", "collect"].contains(&lname.as_str()) {
+            return Err(ParseError::unsupported(
+                call_span,
+                format!("DISTINCT in {name}()"),
+            ));
+        }
+        Ok(ExprKind::Call {
+            name: lname,
+            distinct,
+            args,
+            star,
+        })
+    }
+
+    fn parse_case(&mut self, start: Span) -> Result<Expr, ParseError> {
+        self.bump(); // CASE
+        let operand = if self.at_kw("WHEN") {
+            None
+        } else {
+            Some(Box::new(self.parse_expr(0)?))
+        };
+        let mut whens = Vec::new();
+        while self.eat_kw("WHEN") {
+            let cond = self.parse_expr(0)?;
+            self.expect_kw("THEN")?;
+            let res = self.parse_expr(0)?;
+            whens.push((cond, res));
+        }
+        if whens.is_empty() {
+            return Err(self.expected("WHEN"));
+        }
+        let else_ = if self.eat_kw("ELSE") {
+            Some(Box::new(self.parse_expr(0)?))
+        } else {
+            None
+        };
+        self.expect_kw("END")?;
+        let end = self.prev_span();
+        Ok(Expr::new(
+            ExprKind::Case {
+                operand,
+                whens,
+                else_,
+            },
+            Span::new(start.lo, end.hi),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ClauseKind {
+    With,
+    Return,
+}
+
+enum InfixKind {
+    Bin(BinOp),
+    StrPred(StrPredOp, bool),
+    In(bool),
+}

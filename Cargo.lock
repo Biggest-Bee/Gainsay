@@ -111,6 +111,9 @@ dependencies = [
 [[package]]
 name = "gainsay-parse"
 version = "0.1.0"
+dependencies = [
+ "gainsay-graph",
+]
 
 [[package]]
 name = "gainsay-shrink"

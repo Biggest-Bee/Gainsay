@@ -212,7 +212,7 @@ pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     out
 }
 
-pub(crate) fn quote_string(s: &str) -> String {
+pub fn quote_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for c in s.chars() {
@@ -230,7 +230,7 @@ pub(crate) fn quote_string(s: &str) -> String {
     out
 }
 
-pub(crate) fn unquote_string(s: &str) -> Result<String, String> {
+pub fn unquote_string(s: &str) -> Result<String, String> {
     let t = s.trim();
     let q = t
         .chars()

@@ -5,7 +5,7 @@ mod create;
 mod value;
 
 pub use create::{parse_create_script, to_create_script};
-pub use value::Value;
+pub use value::{Value, quote_string as quote_pub, unquote_string as unquote_pub};
 
 use std::collections::{BTreeMap, BTreeSet};
 
