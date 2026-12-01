@@ -5,17 +5,17 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-version = "0.2.0"
+version = "0.2.1"
 repository = "https://github.com/Biggest-Bee/Gainsay"
 
 [workspace.dependencies]
-gainsay-graph = { path = "crates/gainsay-graph", version = "0.2.0" }
-gainsay-parse = { path = "crates/gainsay-parse", version = "0.2.0" }
-gainsay-exec = { path = "crates/gainsay-exec", version = "0.2.0" }
-gainsay-gen = { path = "crates/gainsay-gen", version = "0.2.0" }
-gainsay-shrink = { path = "crates/gainsay-shrink", version = "0.2.0" }
-gainsay-diff = { path = "crates/gainsay-diff", version = "0.2.0" }
-gainsay-core = { path = "crates/gainsay-core", version = "0.2.0" }
+gainsay-graph = { path = "crates/gainsay-graph", version = "0.2.1" }
+gainsay-parse = { path = "crates/gainsay-parse", version = "0.2.1" }
+gainsay-exec = { path = "crates/gainsay-exec", version = "0.2.1" }
+gainsay-gen = { path = "crates/gainsay-gen", version = "0.2.1" }
+gainsay-shrink = { path = "crates/gainsay-shrink", version = "0.2.1" }
+gainsay-diff = { path = "crates/gainsay-diff", version = "0.2.1" }
+gainsay-core = { path = "crates/gainsay-core", version = "0.2.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

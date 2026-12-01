@@ -41,7 +41,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "gainsay-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gainsay-core",
  "gainsay-diff",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "gainsay-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gainsay-diff",
  "gainsay-exec",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "gainsay-diff"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gainsay-exec",
  "gainsay-graph",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "gainsay-engines"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gainsay-graph",
  "gainsay-parse",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "gainsay-exec"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gainsay-graph",
  "gainsay-parse",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "gainsay-gen"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gainsay-graph",
  "gainsay-parse",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "gainsay-graph"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rand",
  "thiserror",
@@ -114,14 +114,14 @@ dependencies = [
 
 [[package]]
 name = "gainsay-parse"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gainsay-graph",
 ]
 
 [[package]]
 name = "gainsay-shrink"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gainsay-graph",
 ]
