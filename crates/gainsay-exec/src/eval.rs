@@ -1225,6 +1225,31 @@ fn call_scalar(
     let lname = name.to_ascii_lowercase();
     let _ = distinct; // DISTINCT only meaningful for aggregates
     let _ = star;
+    // Neo4j rejects calls with the wrong number of arguments; silently
+    // ignoring extras would produce wrong results. Unknown names fall
+    // through to UnsupportedFunction below.
+    let arity_ok = match lname.as_str() {
+        "coalesce" => !args.is_empty(),
+        "pi" | "e" | "rand" => args.is_empty(),
+        "atan2" | "split" | "left" | "right" => args.len() == 2,
+        "replace" => args.len() == 3,
+        "range" | "substring" => (2..=3).contains(&args.len()),
+        "size" | "tointeger" | "toint" | "tofloat" | "tostring" | "id" | "labels" | "type"
+        | "length" | "nodes" | "relationships" | "abs" | "sqrt" | "ceil" | "floor" | "round"
+        | "sign" | "exp" | "log" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
+        | "degrees" | "radians" | "sinh" | "cosh" | "tanh" | "head" | "tail" | "last" | "keys"
+        | "values" | "properties" | "reverse" | "tolower" | "toupper" | "trim" | "ltrim"
+        | "rtrim" | "date" | "time" | "localtime" | "localdatetime" | "datetime" | "duration" => {
+            args.len() == 1
+        }
+        _ => true,
+    };
+    if !arity_ok {
+        return Err(EvalError::Type(format!(
+            "{lname}() called with {} argument(s)",
+            args.len()
+        )));
+    }
     match lname.as_str() {
         "count" | "sum" | "avg" | "min" | "max" | "collect" | "percentilecont"
         | "percentiledisc" | "stdev" | "stdevp" => {
@@ -1480,7 +1505,7 @@ fn call_scalar(
                     }
                 }
             }
-            if vals.is_empty() || vals.len() > 3 {
+            if vals.len() < 2 || vals.len() > 3 {
                 return Err(EvalError::Type("range() expects 2 or 3 arguments".into()));
             }
             let (start, stop) = (vals[0], vals[1]);
@@ -1656,7 +1681,12 @@ fn call_scalar(
                     let lo = norm(st);
                     let hi = match la {
                         Some(Value::Int(l)) => (lo + l.max(0)).min(n),
-                        Some(_) => unreachable!(),
+                        Some(other) => {
+                            return Err(EvalError::Type(format!(
+                                "substring() length must be an integer, got {}",
+                                type_name(&other)
+                            )));
+                        }
                         None => n,
                     };
                     if hi <= lo {
@@ -1719,11 +1749,10 @@ fn call_scalar(
             match v {
                 Value::Null => Ok(Value::Null),
                 Value::Str(s) => {
-                    let t = s.trim();
                     let out = match lname.as_str() {
-                        "ltrim" => t.trim_start(),
-                        "rtrim" => t.trim_end(),
-                        _ => t,
+                        "trim" => s.trim(),
+                        "ltrim" => s.trim_start(),
+                        _ => s.trim_end(),
                     };
                     Ok(Value::Str(out.to_string()))
                 }
@@ -2019,6 +2048,19 @@ fn eval_call(
 ) -> Result<Value, EvalError> {
     let lname = name.to_ascii_lowercase();
     if is_aggregate_name(&lname) {
+        // percentiles take (value, p); all other aggregates take one arg.
+        // count(*) carries no value argument (star flag instead).
+        let want = if lname.starts_with("percentile") {
+            2
+        } else {
+            1
+        };
+        if !star && args.len() != want {
+            return Err(EvalError::Type(format!(
+                "{lname}() called with {} argument(s)",
+                args.len()
+            )));
+        }
         match group {
             Some(g) => eval_aggregate(&lname, distinct, args, star, env, g, ctx),
             None => Err(EvalError::AggregateOutsideProjection(lname)),

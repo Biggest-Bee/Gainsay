@@ -194,6 +194,24 @@ fn arithmetic_and_functions() {
 }
 
 #[test]
+fn arg_count_and_string_edge_cases() {
+    let g = graph("CREATE (a:N {v:1})");
+    // range() with wrong arg counts must error, not panic
+    assert!(run_err("MATCH (n:N) RETURN range(5)", &g).contains("range()"));
+    assert!(run_err("MATCH (n:N) RETURN range(1,2,3,4)", &g).contains("range()"));
+    // substring() with a non-integer length must error, not panic
+    assert!(run_err("MATCH (n:N) RETURN substring('abc', 0, 1.5)", &g).contains("substring()"));
+    // ltrim/rtrim must only strip their own side
+    let r = run(
+        "MATCH (n:N) RETURN ltrim('  hi  ') AS l, rtrim('  hi  ') AS r, trim('  hi  ') AS t",
+        &g,
+    );
+    assert_eq!(r.rows[0][0], Value::Str("hi  ".into()));
+    assert_eq!(r.rows[0][1], Value::Str("  hi".into()));
+    assert_eq!(r.rows[0][2], Value::Str("hi".into()));
+}
+
+#[test]
 fn errors_are_typed() {
     let g = graph("CREATE (a:N {v:1})");
     assert!(run_err("MATCH (n:N) RETURN 1 / 0", &g).contains("division"));
