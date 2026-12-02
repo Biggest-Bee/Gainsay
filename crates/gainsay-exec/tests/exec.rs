@@ -453,12 +453,11 @@ fn exists_subquery() {
     assert_eq!(r3.rows[0][0], Value::Bool(false));
     // unbound var inside subquery must error
     assert!(
-        run_err(
+        !run_err(
             "MATCH (n) WHERE EXISTS { MATCH (z:Nope) WHERE z.q = missing_var } RETURN n",
             &g,
         )
-        .len()
-            > 0
+        .is_empty()
     );
     // EXISTS as a bare expression
     let r4 = run(
@@ -488,12 +487,11 @@ fn point_distance() {
     }
     // mixed CRS errors
     assert!(
-        run_err(
+        !run_err(
             "RETURN distance(point({x:0,y:0}), point({latitude:0,longitude:0}))",
             &g,
         )
-        .len()
-            > 0
+        .is_empty()
     );
     // point equality
     let r3 = run("RETURN point({x:1,y:2}) = point({x:1,y:2})", &g);
@@ -526,7 +524,7 @@ fn bughunt_new_features() {
     let r4 = run("RETURN 5 =~ 'x'", &g);
     assert_eq!(r4.rows[0][0], Value::Null);
     // invalid regex -> error not panic
-    assert!(run_err("RETURN 'x' =~ '['", &g).len() > 0);
+    assert!(!run_err("RETURN 'x' =~ '['", &g).is_empty());
     // REMOVE missing prop / missing label are no-ops
     let ast = parse("MATCH (n:N {x:1}) REMOVE n.nope, n:NoSuchLabel RETURN n.x").unwrap();
     let rs = gainsay_exec::exec_query(&ast, &g, &ExecConfig::default()).unwrap();
@@ -542,7 +540,7 @@ fn bughunt_new_features() {
         other => panic!("bad map proj: {other:?}"),
     }
     // FOREACH over non-list -> no-op per row? Neo4j errors on non-list
-    let r6 = run_err(
+    run_err(
         "MATCH (n:N {x:1}) FOREACH t IN n.x | SET n.seen = t RETURN n",
         &g,
     );
@@ -627,12 +625,11 @@ fn bughunt_edge_cases_2() {
     let _ = r6;
     // negative: exists with write clause rejected
     assert!(
-        run_err(
+        !run_err(
             "MATCH (n) WHERE EXISTS { MATCH (m) CREATE (x:Z) } RETURN n",
             &g,
         )
-        .len()
-            > 0
+        .is_empty()
     );
 }
 

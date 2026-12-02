@@ -722,8 +722,12 @@ fn parse_date_prefix(s: &str) -> Result<(i64, u32, u32, &str), String> {
     Ok((y, m, d, &s[10..]))
 }
 
-/// Parses `HH:MM[:SS[.frac]][offset]`; returns (h, m, s, nano, offset, rest).
-fn parse_time_body(s: &str) -> Result<(u32, u32, u32, u32, Option<i32>, &str), String> {
+/// (hour, minute, second, nanosecond, utc-offset-seconds, remaining input)
+/// produced by [`parse_time_body`].
+type TimeParts<'a> = (u32, u32, u32, u32, Option<i32>, &'a str);
+
+/// Parses `HH:MM[:SS[.frac]][offset]`.
+fn parse_time_body(s: &str) -> Result<TimeParts<'_>, String> {
     let b = s.as_bytes();
     if b.len() < 5 || b[2] != b':' {
         return Err("expected HH:MM".into());
