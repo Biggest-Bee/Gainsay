@@ -6,8 +6,8 @@ mod temporal;
 mod value;
 
 pub use create::{parse_create_script, to_create_script};
-pub use temporal::Temporal;
-pub use value::{Value, quote_string as quote_pub, unquote_string as unquote_pub};
+pub use temporal::{parse_temporal_literal, Temporal};
+pub use value::{Point, Value, quote_string as quote_pub, unquote_string as unquote_pub};
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -28,6 +28,11 @@ impl Expr {
     }
 }
 
+/// Hidden builtin name for map projections desugared by the parser
+/// (`expr { ... }` becomes `Call(MAP_PROJ_FN, [base, item, ...])`).
+/// Contains a control char so it can never collide with a real function name.
+pub const MAP_PROJ_FN: &str = "\u{1}gainsay_map_proj";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
     Lit(Value),
@@ -102,6 +107,10 @@ pub enum ExprKind {
         pattern: Box<Pattern>,
         body: Box<Expr>,
     },
+    /// `EXISTS { query }` - correlated subquery; true iff it yields a row.
+    ExistsSub {
+        query: Box<Query>,
+    },
     /// `ALL/ANY/NONE/SINGLE(x IN list (WHERE pred)?)`
     Quantifier {
         op: QuantOp,
@@ -158,6 +167,8 @@ pub enum StrPredOp {
     StartsWith,
     EndsWith,
     Contains,
+    /// =~ regular expression match (full-string match, Neo4j semantics).
+    Regex,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +196,8 @@ pub enum Clause {
     Merge(MergeClause),
     Set(SetClause),
     Delete(DeleteClause),
+    Remove(RemoveClause),
+    Foreach(ForeachClause),
 }
 
 impl Clause {
@@ -197,6 +210,8 @@ impl Clause {
             Clause::Merge(c) => c.span,
             Clause::Set(c) => c.span,
             Clause::Delete(c) => c.span,
+            Clause::Remove(c) => c.span,
+            Clause::Foreach(c) => c.span,
         }
     }
 }
@@ -321,5 +336,21 @@ pub enum SetOp {
 pub struct DeleteClause {
     pub detach: bool,
     pub exprs: Vec<Expr>,
+    pub span: Span,
+}
+
+/// `REMOVE item [, item]*` where each item is `expr.prop` or `expr:Label`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoveClause {
+    pub items: Vec<Expr>,
+    pub span: Span,
+}
+
+/// `FOREACH var IN list | updatingClause+`
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeachClause {
+    pub var: String,
+    pub list: Expr,
+    pub clauses: Vec<Clause>,
     pub span: Span,
 }

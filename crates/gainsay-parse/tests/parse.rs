@@ -146,9 +146,9 @@ fn precedence_checks() {
 fn unsupported_features() {
     for q in [
         "CALL db.labels() YIELD label RETURN label",
-        "MATCH (n) RETURN n.name =~ 'A.*'",
-        "MATCH (n) RETURN exists(n.name)",
-        "MATCH (n) RETURN randomUUID()",
+        "LOAD CSV FROM 'file:///x.csv' AS row RETURN row",
+        "MATCH (n) RETURN char_length(n.name)",
+        "MATCH (n) RETURN character_length(n.name)",
     ] {
         let e = parse(q).unwrap_err();
         assert!(e.is_unsupported(), "{q} should be Unsupported, got {e}");

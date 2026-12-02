@@ -602,6 +602,9 @@ fn value_json(v: &gainsay_graph::Value) -> serde_json::Value {
         Temporal(t) => serde_json::json!({"temporal": t.display()}),
         Node(id) => serde_json::json!({"node": id}),
         Edge(id) => serde_json::json!({"edge": id}),
+        Point(p) => serde_json::json!({
+            "point": {"x": p.x, "y": p.y, "wgs84": p.wgs84}
+        }),
         Path(steps) => serde_json::json!(
             steps
                 .iter()

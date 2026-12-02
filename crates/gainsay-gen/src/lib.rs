@@ -143,6 +143,59 @@ pub fn infer_schema(ref_q: &Query, cand_q: &Query) -> Schema {
                         walk_expr(e, &mut |e| infer_prop_from_expr(e, &mut s, &rel_vars));
                     }
                 }
+                Clause::Remove(c) => {
+                    for e in &c.items {
+                        walk_expr(e, &mut |e| infer_prop_from_expr(e, &mut s, &rel_vars));
+                    }
+                }
+                Clause::Foreach(f) => {
+                    walk_expr(&f.list, &mut |e| infer_prop_from_expr(e, &mut s, &rel_vars));
+                    // inner clauses are write-only; infer props they touch
+                    for ic in &f.clauses {
+                        match ic {
+                            Clause::Create(c) => {
+                                for p in &c.patterns {
+                                    infer_pattern_props(p, &mut s);
+                                }
+                            }
+                            Clause::Merge(c) => {
+                                for p in &c.patterns {
+                                    infer_pattern_props(p, &mut s);
+                                }
+                            }
+                            Clause::Set(c) => {
+                                for i in &c.items {
+                                    walk_expr(&i.target, &mut |e| {
+                                        infer_prop_from_expr(e, &mut s, &rel_vars)
+                                    });
+                                    walk_expr(&i.value, &mut |e| {
+                                        infer_prop_from_expr(e, &mut s, &rel_vars)
+                                    });
+                                }
+                            }
+                            Clause::Delete(c) => {
+                                for e in &c.exprs {
+                                    walk_expr(e, &mut |e| {
+                                        infer_prop_from_expr(e, &mut s, &rel_vars)
+                                    });
+                                }
+                            }
+                            Clause::Remove(c) => {
+                                for e in &c.items {
+                                    walk_expr(e, &mut |e| {
+                                        infer_prop_from_expr(e, &mut s, &rel_vars)
+                                    });
+                                }
+                            }
+                            Clause::Foreach(n) => {
+                                walk_expr(&n.list, &mut |e| {
+                                    infer_prop_from_expr(e, &mut s, &rel_vars)
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
     }

@@ -625,3 +625,286 @@ impl Ord for Temporal {
         self.cmp_impl(other)
     }
 }
+
+/// Parse a Neo4j temporal literal body: `date'...'`, `time'...'`,
+/// `localtime'...'`, `datetime'...'`, `localdatetime'...'`, `duration'...'`.
+/// Returns Err with a human-readable message on malformed input.
+pub fn parse_temporal_literal(kind: &str, s: &str) -> Result<Temporal, String> {
+    let kind = kind.to_ascii_lowercase();
+    match kind.as_str() {
+        "date" => {
+            let (y, m, d, rest) = parse_date_prefix(s)?;
+            if !rest.is_empty() {
+                return Err(format!("trailing characters in date literal '{rest}'"));
+            }
+            Ok(Temporal::Date {
+                year: y,
+                month: m,
+                day: d,
+            })
+        }
+        "time" | "localtime" => {
+            let (h, mi, sec, nano, off, rest) = parse_time_body(s)?;
+            if !rest.is_empty() {
+                return Err(format!("trailing characters in {kind} literal '{rest}'"));
+            }
+            match (kind.as_str(), off) {
+                ("time", Some(o)) => Ok(Temporal::Time {
+                    hour: h,
+                    minute: mi,
+                    second: sec,
+                    nano,
+                    offset_secs: o,
+                }),
+                ("time", None) => Err("time literal requires a UTC offset".into()),
+                ("localtime", None) => Ok(Temporal::LocalTime {
+                    hour: h,
+                    minute: mi,
+                    second: sec,
+                    nano,
+                }),
+                _ => Err(format!("{kind} literal must not have a UTC offset")),
+            }
+        }
+        "datetime" | "localdatetime" => {
+            let (y, m, d, rest) = parse_date_prefix(s)?;
+            let rest = rest
+                .strip_prefix('T')
+                .or_else(|| rest.strip_prefix(' '))
+                .ok_or_else(|| {
+                    "datetime literal requires 'T' (or space) separator".to_string()
+                })?;
+            let (h, mi, sec, nano, off, rest2) = parse_time_body(rest)?;
+            if !rest2.is_empty() {
+                return Err(format!("trailing characters in {kind} literal '{rest2}'"));
+            }
+            match (kind.as_str(), off) {
+                ("datetime", Some(o)) => Ok(Temporal::DateTime {
+                    year: y,
+                    month: m,
+                    day: d,
+                    hour: h,
+                    minute: mi,
+                    second: sec,
+                    nano,
+                    offset_secs: o,
+                }),
+                ("datetime", None) => Err("datetime literal requires a UTC offset".into()),
+                ("localdatetime", None) => Ok(Temporal::LocalDateTime {
+                    year: y,
+                    month: m,
+                    day: d,
+                    hour: h,
+                    minute: mi,
+                    second: sec,
+                    nano,
+                }),
+                _ => Err(format!("{kind} literal must not have a UTC offset")),
+            }
+        }
+        "duration" => parse_duration_literal(s),
+        other => Err(format!("unknown temporal literal kind '{other}'")),
+    }
+}
+
+fn parse_date_prefix(s: &str) -> Result<(i64, u32, u32, &str), String> {
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return Err("expected YYYY-MM-DD".into());
+    }
+    let y: i64 = s[0..4].parse().map_err(|_| "bad year".to_string())?;
+    let m: u32 = s[5..7].parse().map_err(|_| "bad month".to_string())?;
+    let d: u32 = s[8..10].parse().map_err(|_| "bad day".to_string())?;
+    if !(1..=12).contains(&m) {
+        return Err(format!("month {m} out of range"));
+    }
+    if !(1..=31).contains(&d) {
+        return Err(format!("day {d} out of range"));
+    }
+    Ok((y, m, d, &s[10..]))
+}
+
+/// Parses `HH:MM[:SS[.frac]][offset]`; returns (h, m, s, nano, offset, rest).
+fn parse_time_body(s: &str) -> Result<(u32, u32, u32, u32, Option<i32>, &str), String> {
+    let b = s.as_bytes();
+    if b.len() < 5 || b[2] != b':' {
+        return Err("expected HH:MM".into());
+    }
+    let h: u32 = s[0..2].parse().map_err(|_| "bad hour".to_string())?;
+    let mi: u32 = s[3..5].parse().map_err(|_| "bad minute".to_string())?;
+    if h > 24 || mi > 59 {
+        return Err("time field out of range".into());
+    }
+    let mut i = 5;
+    let mut sec = 0u32;
+    let mut nano = 0u32;
+    if i < b.len() && b[i] == b':' {
+        let e = i + 1 + 2;
+        if e > b.len() {
+            return Err("truncated seconds".into());
+        }
+        sec = s[i + 1..e]
+            .parse()
+            .map_err(|_| "bad second".to_string())?;
+        i = e;
+        if sec > 60 {
+            return Err("second out of range".into());
+        }
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits = &s[start..i];
+            if digits.is_empty() || digits.len() > 9 {
+                return Err("fraction must be 1-9 digits".into());
+            }
+            let mut n: u64 = digits.parse().map_err(|_| "bad fraction".to_string())?;
+            for _ in digits.len()..9 {
+                n *= 10;
+            }
+            nano = n as u32;
+        }
+    }
+    // offset: 'Z' or +/-HH[:MM]
+    let mut off = None;
+    if i < b.len() && (b[i] == b'Z' || b[i] == b'z') {
+        i += 1;
+        off = Some(0);
+    } else if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        let sign: i64 = if b[i] == b'-' { -1 } else { 1 };
+        let mut j = i + 1;
+        if j + 2 > b.len() {
+            return Err("truncated offset".into());
+        }
+        let oh: i64 = s[j..j + 2].parse().map_err(|_| "bad offset hour".to_string())?;
+        j += 2;
+        let mut om = 0i64;
+        if j < b.len() && b[j] == b':' {
+            if j + 3 > b.len() {
+                return Err("truncated offset".into());
+            }
+            om = s[j + 1..j + 3]
+                .parse()
+                .map_err(|_| "bad offset minute".to_string())?;
+            j += 3;
+        }
+        if oh > 23 || om > 59 {
+            return Err("offset out of range".into());
+        }
+        off = Some((sign * (oh * 3600 + om * 60)) as i32);
+        i = j;
+    }
+    Ok((h, mi, sec, nano, off, &s[i..]))
+}
+
+/// ISO-8601 duration: `[+-]P[nY][nM][nW][nD][T[nH][nM][nS[.frac]]]`.
+fn parse_duration_literal(s: &str) -> Result<Temporal, String> {
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let s = s
+        .strip_prefix('P')
+        .ok_or_else(|| "duration must start with 'P'".to_string())?;
+    let (date_part, time_part) = match s.find('T') {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    let mut months: i64 = 0;
+    let mut days: i64 = 0;
+    let mut nanos: i128 = 0;
+    let mut any = false;
+
+    // date part: number+unit pairs, units Y M W D
+    let mut i = 0;
+    let db = date_part.as_bytes();
+    while i < db.len() {
+        let start = i;
+        while i < db.len() && db[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return Err(format!("expected number in duration at '{date_part}'"));
+        }
+        let n: i64 = date_part[start..i]
+            .parse()
+            .map_err(|_| "duration number too large".to_string())?;
+        if i >= db.len() {
+            return Err("duration component missing unit".into());
+        }
+        match db[i] {
+            b'Y' => months += n * 12,
+            b'M' => months += n,
+            b'W' => days += n * 7,
+            b'D' => days += n,
+            _ => return Err(format!("bad duration unit '{}'", db[i] as char)),
+        }
+        i += 1;
+        any = true;
+    }
+
+    if let Some(tp) = time_part {
+        let tb = tp.as_bytes();
+        let mut i = 0;
+        while i < tb.len() {
+            let start = i;
+            while i < tb.len() && (tb[i].is_ascii_digit() || tb[i] == b'.') {
+                i += 1;
+            }
+            if i == start {
+                return Err(format!(
+                    "expected number in duration time part at '{tp}'"
+                ));
+            }
+            let num_str = &tp[start..i];
+            if i >= tb.len() {
+                return Err("duration component missing unit".into());
+            }
+            let unit = tb[i] as char;
+            i += 1;
+            let mult: i128 = match unit {
+                'H' => 3_600_000_000_000,
+                'M' => 60_000_000_000,
+                'S' => 1_000_000_000,
+                _ => return Err(format!("bad duration unit '{unit}'")),
+            };
+            if unit == 'S' && num_str.contains('.') {
+                let (w, f) = num_str.split_once('.').unwrap();
+                let whole: i128 = w.parse().map_err(|_| "bad seconds".to_string())?;
+                let mut frac = f.to_string();
+                while frac.len() < 9 {
+                    frac.push('0');
+                }
+                if frac.len() > 9 {
+                    return Err("fraction too precise".into());
+                }
+                let fpart: i128 = frac.parse().map_err(|_| "bad fraction".to_string())?;
+                nanos += whole * mult + fpart;
+            } else if num_str.contains('.') {
+                // fraction on non-seconds units is not allowed
+                return Err(format!("fraction not allowed on '{unit}' component"));
+            } else {
+                let n: i128 = num_str
+                    .parse()
+                    .map_err(|_| "duration number too large".to_string())?;
+                nanos += n * mult;
+            }
+            any = true;
+        }
+    }
+
+    if !any {
+        return Err("empty duration literal".into());
+    }
+    if nanos > i64::MAX as i128 || nanos < i64::MIN as i128 {
+        return Err("duration too large".into());
+    }
+    let sign: i64 = if neg { -1 } else { 1 };
+    Ok(Temporal::Duration {
+        months: months * sign,
+        days: days * sign,
+        nanos: (nanos as i64) * sign,
+    })
+}

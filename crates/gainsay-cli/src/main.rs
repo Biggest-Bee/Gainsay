@@ -264,6 +264,13 @@ fn value_str(v: &Value) -> String {
                 .join(", ")
         ),
         Value::Temporal(t) => format!("'{}'", t.display()),
+        Value::Point(p) => {
+            if p.wgs84 {
+                format!("point({{latitude: {}, longitude: {}}})", p.y, p.x)
+            } else {
+                format!("point({{x: {}, y: {}}})", p.x, p.y)
+            }
+        }
         Value::Node(id) => format!("node#{id}"),
         Value::Edge(id) => format!("rel#{id}"),
         Value::Path(_) => "path".into(),

@@ -119,6 +119,28 @@ fn print_clause(c: &Clause, s: &mut String) {
                 print_expr(e, s);
             }
         }
+        Clause::Remove(c) => {
+            s.push_str("REMOVE ");
+            for (i, e) in c.items.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                print_expr(e, s);
+            }
+        }
+        Clause::Foreach(f) => {
+            s.push_str("FOREACH ");
+            write_ident(s, &f.var);
+            s.push_str(" IN ");
+            print_expr(&f.list, s);
+            s.push_str(" | ");
+            for (i, ic) in f.clauses.iter().enumerate() {
+                if i > 0 {
+                    s.push(' ');
+                }
+                print_clause(ic, s);
+            }
+        }
     }
 }
 
@@ -280,6 +302,7 @@ fn is_atomic(k: &ExprKind) -> bool {
             | ExprKind::PatternComp { .. }
             | ExprKind::Quantifier { .. }
             | ExprKind::PatternPred { .. }
+            | ExprKind::ExistsSub { .. }
             | ExprKind::Param(_)
             | ExprKind::Map(_)
             | ExprKind::Var(_)
@@ -316,6 +339,7 @@ fn print_base(e: &Expr, s: &mut String) {
         | ExprKind::PatternComp { .. }
         | ExprKind::Quantifier { .. }
         | ExprKind::PatternPred { .. }
+        | ExprKind::ExistsSub { .. }
         | ExprKind::Param(_)
         | ExprKind::Map(_) => print_expr(e, s),
         _ => {
@@ -438,6 +462,7 @@ fn print_expr(e: &Expr, s: &mut String) {
                 StrPredOp::StartsWith => "STARTS WITH ",
                 StrPredOp::EndsWith => "ENDS WITH ",
                 StrPredOp::Contains => "CONTAINS ",
+                StrPredOp::Regex => " =~ ",
             });
             print_child(pattern, s);
         }
@@ -539,6 +564,25 @@ fn print_expr(e: &Expr, s: &mut String) {
         }
         ExprKind::PatternPred { pattern } => {
             print_pattern(pattern, s);
+        }
+        ExprKind::ExistsSub { query } => {
+            s.push_str("EXISTS {");
+            for (i, c) in query.clauses.iter().enumerate() {
+                if i > 0 {
+                    s.push(' ');
+                }
+                print_clause(c, s);
+            }
+            for u in &query.unions {
+                s.push_str(if u.all { " UNION ALL " } else { " UNION " });
+                for (i, c) in u.query.clauses.iter().enumerate() {
+                    if i > 0 {
+                        s.push(' ');
+                    }
+                    print_clause(c, s);
+                }
+            }
+            s.push_str(" }");
         }
         ExprKind::Param(name) => {
             s.push('$');

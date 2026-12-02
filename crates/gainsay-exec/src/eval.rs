@@ -131,6 +131,7 @@ pub fn type_name(v: &Value) -> &'static str {
         Value::Node(_) => "node",
         Value::Edge(_) => "relationship",
         Value::Path(_) => "path",
+        Value::Point(_) => "point",
     }
 }
 
@@ -186,6 +187,7 @@ pub fn eq3(a: &Value, b: &Value) -> Result<Option<bool>, EvalError> {
         (Node(x), Node(y)) => x == y,
         (Edge(x), Edge(y)) => x == y,
         (Path(x), Path(y)) => x == y,
+        (Value::Point(x), Value::Point(y)) => x == y,
         _ => false, // different types are never equal (no error)
     }))
 }
@@ -216,6 +218,7 @@ pub fn cypher_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
             Value::Bool(_) => 6,
             Value::Int(_) | Value::Float(_) => 7,
             Value::Temporal(_) => 8,
+            Value::Point(_) => 8,
             Value::Null => 9,
         }
     }
@@ -365,13 +368,127 @@ const AGGREGATES: &[&str] = &[
     "stdevp",
 ];
 
+/// Visit every expression inside a query's clauses (including FOREACH
+/// bodies and UNION branches). Used for EXISTS subquery analysis.
+pub(crate) fn for_each_query_expr<'a>(q: &'a gainsay_parse::Query, f: &mut impl FnMut(&'a Expr)) {
+    for c in &q.clauses {
+        for_each_clause_expr(c, f);
+    }
+    for u in &q.unions {
+        for_each_query_expr(&u.query, f);
+    }
+}
+
+pub(crate) fn for_each_clause_expr<'a>(c: &'a gainsay_parse::Clause, f: &mut impl FnMut(&'a Expr)) {
+    use gainsay_parse::Clause;
+    match c {
+        Clause::Match(m) => {
+            for p in &m.patterns {
+                for part in &p.parts {
+                    match part {
+                        gainsay_parse::PatternPart::Node(n) => {
+                            for (_, e) in &n.props {
+                                f(e);
+                            }
+                        }
+                        gainsay_parse::PatternPart::Rel(r) => {
+                            for (_, e) in &r.props {
+                                f(e);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(w) = &m.where_ {
+                f(w);
+            }
+        }
+        Clause::With(p) | Clause::Return(p) => {
+            for e in &p.items {
+                f(e);
+            }
+            if let Some(w) = &p.where_ {
+                f(w);
+            }
+            for o in &p.order_by {
+                f(&o.expr);
+            }
+            if let Some(s) = &p.skip {
+                f(s);
+            }
+            if let Some(l) = &p.limit {
+                f(l);
+            }
+        }
+        Clause::Unwind(u) => f(&u.expr),
+        Clause::Create(c) => {
+            for p in &c.patterns {
+                for part in &p.parts {
+                    match part {
+                        gainsay_parse::PatternPart::Node(n) => {
+                            for (_, e) in &n.props {
+                                f(e);
+                            }
+                        }
+                        gainsay_parse::PatternPart::Rel(r) => {
+                            for (_, e) in &r.props {
+                                f(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Clause::Merge(c) => {
+            for p in &c.patterns {
+                for part in &p.parts {
+                    match part {
+                        gainsay_parse::PatternPart::Node(n) => {
+                            for (_, e) in &n.props {
+                                f(e);
+                            }
+                        }
+                        gainsay_parse::PatternPart::Rel(r) => {
+                            for (_, e) in &r.props {
+                                f(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Clause::Set(c) => {
+            for i in &c.items {
+                f(&i.target);
+                f(&i.value);
+            }
+        }
+        Clause::Delete(c) => {
+            for e in &c.exprs {
+                f(e);
+            }
+        }
+        Clause::Remove(c) => {
+            for e in &c.items {
+                f(e);
+            }
+        }
+        Clause::Foreach(fc) => {
+            f(&fc.list);
+            for ic in &fc.clauses {
+                for_each_clause_expr(ic, f);
+            }
+        }
+    }
+}
+
 /// Volatile functions whose results may differ per call - banned inside
 /// aggregate arguments (TCK NonConstantExpression).
 pub fn contains_volatile(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Call { name, args, .. } => {
             let l = name.to_ascii_lowercase();
-            if matches!(l.as_str(), "rand" | "randomuuid") {
+            if matches!(l.as_str(), "rand" | "randomuuid" | "timestamp") {
                 return true;
             }
             args.iter().any(contains_volatile)
@@ -431,6 +548,11 @@ pub fn contains_volatile(e: &Expr) -> bool {
             }
             gainsay_parse::PatternPart::Rel(r) => r.props.iter().any(|(_, e)| contains_volatile(e)),
         }),
+        ExprKind::ExistsSub { query } => {
+            let mut found = false;
+            for_each_query_expr(query, &mut |e| found |= contains_volatile(e));
+            found
+        }
         _ => false,
     }
 }
@@ -504,6 +626,9 @@ pub fn contains_aggregate(e: &Expr) -> bool {
                 r.props.iter().any(|(_, e)| contains_aggregate(e))
             }
         }),
+        // Aggregates inside an EXISTS subquery are scoped to that subquery's
+        // own projection - they do not make the outer expression an aggregate.
+        ExprKind::ExistsSub { .. } => false,
         _ => false,
     }
 }
@@ -723,6 +848,14 @@ pub fn eval(
                 out.push(eval(body, &b, None, ctx)?);
             }
             Ok(Value::List(out))
+        }
+        ExprKind::ExistsSub { query } => {
+            let hit = crate::exec::exists_subquery(query, env, ctx.graph, ctx.cfg)
+                .map_err(|e| match e {
+                    crate::ExecError::Eval(ev) => ev,
+                    other => EvalError::Other(other.to_string()),
+                })?;
+            Ok(Value::Bool(hit))
         }
         ExprKind::Quantifier {
             op,
@@ -1011,8 +1144,10 @@ fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, EvalError> {
             }
             _ => {}
         }
-        // temporal +/- duration arithmetic
-        if let (Temporal(t), Temporal(gainsay_graph::Temporal::Duration { .. })) = (l, r) {
+        // temporal +/- duration arithmetic (duration+duration handled below)
+        if let (Temporal(t), Temporal(gainsay_graph::Temporal::Duration { .. })) = (l, r)
+            && !matches!(t, gainsay_graph::Temporal::Duration { .. })
+        {
             let Value::Temporal(dur) = r else {
                 unreachable!()
             };
@@ -1029,6 +1164,7 @@ fn arith(op: BinOp, l: &Value, r: &Value) -> Result<Value, EvalError> {
         }
         if op == Add
             && let (Temporal(gainsay_graph::Temporal::Duration { .. }), Temporal(t)) = (l, r)
+            && !matches!(t, gainsay_graph::Temporal::Duration { .. })
         {
             let Value::Temporal(dur) = l else {
                 unreachable!()
@@ -1176,6 +1312,14 @@ fn str_pred(op: StrPredOp, s: &Value, p: &Value, negated: bool) -> Result<Value,
         StartsWith => s.starts_with(p.as_str()),
         EndsWith => s.ends_with(p.as_str()),
         Contains => s.contains(p.as_str()),
+        Regex => {
+            // Neo4j =~ is a full-string match (Java String.matches semantics)
+            let anchored = format!("^(?:{})$", p);
+            let re = regex::Regex::new(&anchored).map_err(|e| {
+                EvalError::Type(format!("invalid regular expression: {e}"))
+            })?;
+            re.is_match(s)
+        }
     };
     Ok(Value::Bool(hit ^ negated))
 }
@@ -1230,8 +1374,9 @@ fn call_scalar(
     // through to UnsupportedFunction below.
     let arity_ok = match lname.as_str() {
         "coalesce" => !args.is_empty(),
-        "pi" | "e" | "rand" => args.is_empty(),
-        "atan2" | "split" | "left" | "right" => args.len() == 2,
+        "pi" | "e" | "rand" | "timestamp" | "randomuuid" => args.is_empty(),
+        "atan2" | "split" | "left" | "right" | "distance" => args.len() == 2,
+        "point" => args.len() == 1,
         "replace" => args.len() == 3,
         "range" | "substring" => (2..=3).contains(&args.len()),
         "size" | "tointeger" | "toint" | "tofloat" | "tostring" | "id" | "labels" | "type"
@@ -1489,6 +1634,96 @@ fn call_scalar(
                 let _ = eval_arg(args, 0, env, group, ctx)?;
             }
             Ok(Value::Float(ctx.rand_f64()))
+        }
+        "timestamp" => {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            Ok(Value::Int(ms))
+        }
+        "randomuuid" => {
+            // UUIDv4 built from the seeded rng so runs stay reproducible
+            let mut b = [0u8; 16];
+            for chunk in b.chunks_mut(8) {
+                chunk.copy_from_slice(&ctx.next_rand().to_le_bytes()[..chunk.len().min(8)]);
+            }
+            b[6] = (b[6] & 0x0f) | 0x40;
+            b[8] = (b[8] & 0x3f) | 0x80;
+            Ok(Value::Str(format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+            )))
+        }
+        "point" => {
+            let v = eval_arg(args, 0, env, group, ctx)?;
+            let Value::Map(m) = v else {
+                return Err(EvalError::Type(format!(
+                    "point() expects a map, got {}",
+                    type_name(&v)
+                )));
+            };
+            let num = |k: &str| -> Result<f64, EvalError> {
+                match m.get(k) {
+                    Some(Value::Int(i)) => Ok(*i as f64),
+                    Some(Value::Float(f)) => Ok(*f),
+                    _ => Err(EvalError::Type(format!(
+                        "point() map entry '{k}' must be a number"
+                    ))),
+                }
+            };
+            if m.contains_key("latitude") || m.contains_key("longitude") {
+                let lat = num("latitude")?;
+                let lon = num("longitude")?;
+                if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                    return Err(EvalError::Type(
+                        "WGS84 point out of range (lat +/-90, lon +/-180)".into(),
+                    ));
+                }
+                Ok(Value::Point(gainsay_graph::Point {
+                    x: lon,
+                    y: lat,
+                    wgs84: true,
+                }))
+            } else {
+                Ok(Value::Point(gainsay_graph::Point {
+                    x: num("x")?,
+                    y: num("y")?,
+                    wgs84: false,
+                }))
+            }
+        }
+        "distance" => {
+            let a = eval_arg(args, 0, env, group, ctx)?;
+            let b = eval_arg(args, 1, env, group, ctx)?;
+            let (Value::Point(p), Value::Point(q)) = (&a, &b) else {
+                return Err(EvalError::Type(format!(
+                    "distance() expects two points, got {} and {}",
+                    type_name(&a),
+                    type_name(&b)
+                )));
+            };
+            if p.wgs84 != q.wgs84 {
+                return Err(EvalError::Type(
+                    "distance() requires both points to use the same CRS".into(),
+                ));
+            }
+            let d = if p.wgs84 {
+                // haversine on the sphere (mean earth radius, metres)
+                let r = 6_371_008.8_f64;
+                let to_rad = std::f64::consts::PI / 180.0;
+                let dlat = (q.y - p.y) * to_rad;
+                let dlon = (q.x - p.x) * to_rad;
+                let h = (dlat / 2.0).sin().powi(2)
+                    + (p.y.to_radians()).cos()
+                        * (q.y.to_radians()).cos()
+                        * (dlon / 2.0).sin().powi(2);
+                2.0 * r * h.sqrt().asin()
+            } else {
+                ((q.x - p.x).powi(2) + (q.y - p.y).powi(2)).sqrt()
+            };
+            Ok(Value::Float(d))
         }
         "range" => {
             // integers only; 2-arg defaults step 1, 3-arg explicit
@@ -2037,6 +2272,79 @@ fn to_string_value(v: &Value) -> Result<Value, EvalError> {
     }
 }
 
+/// Evaluate a desugared map projection `base { ... }`.
+/// args[0] is the base expr; each later arg is a `{k, e}` item map where
+/// `k` is Null for `.*` (merge all source props) or the output key string.
+fn eval_map_projection(
+    args: &[Expr],
+    env: &Binding,
+    group: Option<&GroupCtx<'_>>,
+    ctx: &mut Ctx<'_>,
+) -> Result<Value, EvalError> {
+    let base = eval(&args[0], env, group, ctx)?;
+    // source properties for `.*` expansion
+    let src_props: Option<BTreeMap<String, Value>> = match &base {
+        Value::Null => return Ok(Value::Null),
+        Value::Node(id) => {
+            check_live(&base, ctx.graph)?;
+            match ctx.graph.node(*id) {
+                Some(n) => Some(n.props.clone()),
+                None => return Err(EvalError::Other(format!("node {id} not found"))),
+            }
+        }
+        Value::Edge(id) => {
+            check_live(&base, ctx.graph)?;
+            match ctx.graph.edge(*id) {
+                Some(e) => Some(e.props.clone()),
+                None => return Err(EvalError::Other(format!("edge {id} not found"))),
+            }
+        }
+        Value::Map(m) => Some(m.clone()),
+        other => {
+            return Err(EvalError::Type(format!(
+                "map projection requires a node, relationship or map, got {}",
+                type_name(other)
+            )))
+        }
+    };
+    let mut out = BTreeMap::new();
+    for item in &args[1..] {
+        // item is an unevaluated `{k: lit, e: expr}` map literal
+        let ExprKind::Map(entries) = &item.kind else {
+            return Err(EvalError::Other("bad map projection item".into()));
+        };
+        let mut kv = None;
+        let mut ev = None;
+        for (k, e) in entries {
+            match k.as_str() {
+                "k" => kv = Some(eval(e, env, group, ctx)?),
+                "e" => ev = Some(e),
+                _ => {}
+            }
+        }
+        match kv {
+            None | Some(Value::Null) => {
+                // `.*`: merge all source properties
+                if let Some(p) = &src_props {
+                    for (k, val) in p {
+                        out.insert(k.clone(), val.clone());
+                    }
+                }
+            }
+            Some(Value::Str(key)) => {
+                let e = ev
+                    .ok_or_else(|| EvalError::Other("bad map projection item".into()))?;
+                let val = eval(e, env, group, ctx)?;
+                if !val.is_null() {
+                    out.insert(key.clone(), val);
+                }
+            }
+            _ => return Err(EvalError::Other("bad map projection item".into())),
+        }
+    }
+    Ok(Value::Map(out))
+}
+
 fn eval_call(
     name: &str,
     distinct: bool,
@@ -2047,6 +2355,9 @@ fn eval_call(
     ctx: &mut Ctx<'_>,
 ) -> Result<Value, EvalError> {
     let lname = name.to_ascii_lowercase();
+    if name == MAP_PROJ_FN {
+        return eval_map_projection(args, env, group, ctx);
+    }
     if is_aggregate_name(&lname) {
         // percentiles take (value, p); all other aggregates take one arg.
         // count(*) carries no value argument (star flag instead).

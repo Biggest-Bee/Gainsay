@@ -57,7 +57,7 @@ fn has_write_clauses(query: &Query) -> bool {
     query.clauses.iter().any(|c| {
         matches!(
             c,
-            Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_)
+            Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) | Clause::Remove(_) | Clause::Foreach(_)
         )
     }) || query.unions.iter().any(|u| has_write_clauses(&u.query))
 }
@@ -130,7 +130,7 @@ fn run_clauses(
                 });
             }
             // Write clauses are routed through execute_mut; unreachable here.
-            Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) => {
+            Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) | Clause::Remove(_) | Clause::Foreach(_) => {
                 return Err(ExecError::Unsupported("write clause in read path".into()));
             }
         }
@@ -230,12 +230,18 @@ fn run_clauses_mut(
             Clause::Delete(c) => {
                 exec_delete(&c.exprs, c.detach, &table, graph, cfg, &mut st)?;
             }
+            Clause::Remove(c) => {
+                exec_remove(&c.items, &table, graph, cfg, &mut st)?;
+            }
+            Clause::Foreach(c) => {
+                exec_foreach(c, &table, graph, cfg, &mut st)?;
+            }
         }
     }
     // A query ending in a write clause yields a unit (empty) result.
     let ends_in_write = matches!(
         query.clauses.last(),
-        Some(Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_))
+        Some(Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) | Clause::Remove(_) | Clause::Foreach(_))
     );
     if require_projection && !ends_in_write {
         return Err(ExecError::NoProjection);
@@ -245,6 +251,67 @@ fn run_clauses_mut(
         rows: Vec::new(),
         ordered: false,
     })
+}
+
+/// Evaluate `EXISTS { subquery }` for one outer row: the subquery sees the
+/// outer binding (correlation) plus its own clause-bound variables. Returns
+/// true iff the subquery yields at least one row.
+pub(crate) fn exists_subquery(
+    query: &Query,
+    outer: &Binding,
+    graph: &Graph,
+    cfg: &ExecConfig,
+) -> Result<bool, ExecError> {
+    let scope: BTreeSet<String> = outer.keys().cloned().collect();
+    let pre_scopes = validate_scoped(query, &scope)?;
+    for u in &query.unions {
+        // union branches are independent queries; validate each lazily below
+        let _ = u;
+    }
+    let mut ctx = Ctx::new(graph, cfg);
+    let mut table: Vec<Binding> = vec![outer.clone()];
+    for (i, clause) in query.clauses.iter().enumerate() {
+        match clause {
+            Clause::Match(m) => table = exec_match(m, table, &mut ctx)?,
+            Clause::Unwind(u) => table = exec_unwind(u, table, &mut ctx)?,
+            Clause::With(p) => {
+                let (bindings, _, _, _) =
+                    run_projection(table, p, &pre_scopes[i], &mut ctx)?;
+                table = bindings;
+            }
+            Clause::Return(p) => {
+                let (_, _, rows, _) = run_projection(table, p, &pre_scopes[i], &mut ctx)?;
+                let mut exists = !rows.is_empty();
+                // UNION branches: exists iff any branch yields a row
+                for u in &query.unions {
+                    if exists {
+                        break;
+                    }
+                    exists = exists_subquery(&u.query, outer, graph, cfg)?;
+                }
+                return Ok(exists);
+            }
+            Clause::Create(_)
+            | Clause::Merge(_)
+            | Clause::Set(_)
+            | Clause::Delete(_)
+            | Clause::Remove(_)
+            | Clause::Foreach(_) => {
+                return Err(ExecError::Unsupported(
+                    "write clause inside EXISTS subquery".into(),
+                ));
+            }
+        }
+    }
+    // no RETURN: exists iff the clause sequence leaves any row
+    let mut exists = !table.is_empty();
+    for u in &query.unions {
+        if exists {
+            break;
+        }
+        exists = exists_subquery(&u.query, outer, graph, cfg)?;
+    }
+    Ok(exists)
 }
 
 /// Merge two UNION branch result sets. `all` = UNION ALL (keep duplicates).
@@ -270,6 +337,85 @@ fn merge_union(mut lhs: ResultSet, rhs: ResultSet, all: bool) -> Result<ResultSe
 
 fn verr(msg: impl Into<String>) -> ExecError {
     ExecError::Eval(EvalError::Type(msg.into()))
+}
+
+/// Vars bound by a pattern (path variable, node vars, rel vars).
+fn pattern_bound_vars(p: &gainsay_parse::Pattern, out: &mut BTreeSet<String>) {
+    if let Some(v) = &p.path_var {
+        out.insert(v.clone());
+    }
+    for part in &p.parts {
+        match part {
+            gainsay_parse::PatternPart::Node(n) => {
+                if let Some(v) = &n.var {
+                    out.insert(v.clone());
+                }
+            }
+            gainsay_parse::PatternPart::Rel(r) => {
+                if let Some(v) = &r.var {
+                    out.insert(v.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Vars bound by a single clause. FOREACH inner-clause bindings are scoped
+/// inside the FOREACH, but including them only weakens static checks -
+/// runtime validation remains the backstop.
+fn clause_bound_vars(c: &Clause, out: &mut BTreeSet<String>) {
+    match c {
+        Clause::Match(m) => {
+            for p in &m.patterns {
+                pattern_bound_vars(p, out);
+            }
+        }
+        Clause::Create(c) => {
+            for p in &c.patterns {
+                pattern_bound_vars(p, out);
+            }
+        }
+        Clause::Merge(c) => {
+            for p in &c.patterns {
+                pattern_bound_vars(p, out);
+            }
+        }
+        Clause::Unwind(u) => {
+            out.insert(u.var.clone());
+        }
+        Clause::With(p) | Clause::Return(p) => {
+            for n in proj_bind_names(p).into_iter().flatten() {
+                out.insert(n);
+            }
+        }
+        Clause::Foreach(f) => {
+            out.insert(f.var.clone());
+            for ic in &f.clauses {
+                clause_bound_vars(ic, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Free variables of a subquery: vars used in its expressions that are not
+/// bound by its own clauses. UNION branches are independent scopes sharing
+/// only the enclosing environment.
+fn query_free_vars(q: &Query, out: &mut BTreeSet<String>) {
+    let mut bound = BTreeSet::new();
+    for c in &q.clauses {
+        clause_bound_vars(c, &mut bound);
+    }
+    let mut used = BTreeSet::new();
+    for c in &q.clauses {
+        crate::eval::for_each_clause_expr(c, &mut |e| expr_vars(e, &mut used));
+    }
+    for v in used.difference(&bound) {
+        out.insert(v.clone());
+    }
+    for u in &q.unions {
+        query_free_vars(&u.query, out);
+    }
 }
 
 /// All variable names referenced anywhere inside an expression.
@@ -440,6 +586,16 @@ fn expr_free_vars(e: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeSet<Str
             }
         }
         ExprKind::Call { args, .. } => args.iter().for_each(|a| expr_free_vars(a, bound, out)),
+        ExprKind::ExistsSub { query } => {
+            // Vars the subquery references from the enclosing scope.
+            let mut sub_free = BTreeSet::new();
+            query_free_vars(query, &mut sub_free);
+            for v in sub_free {
+                if !bound.contains(&v) {
+                    out.insert(v);
+                }
+            }
+        }
     }
 }
 
@@ -630,6 +786,9 @@ fn collect_child_exprs<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
                 }
             }
         }
+        // EXISTS subqueries are self-contained scopes: their clauses are not
+        // child expressions of the outer expression tree.
+        ExprKind::ExistsSub { .. } => {}
         ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Param(_) | ExprKind::Star => {}
         ExprKind::Map(entries) => {
             for (_, v) in entries {
@@ -738,6 +897,108 @@ fn check_vars(e: &Expr, scope: &BTreeSet<String>, what: &str) -> Result<(), Exec
     Ok(())
 }
 
+/// Validate a clause inside a FOREACH body. Only updating clauses are
+/// allowed (the parser enforces this); vars bound by CREATE/MERGE remain
+/// visible to subsequent body clauses via the threaded scope.
+fn validate_inner_clause(
+    clause: &Clause,
+    scope: &mut BTreeSet<String>,
+    kinds: &mut BTreeMap<String, VarKind>,
+) -> Result<(), ExecError> {
+    match clause {
+        Clause::Create(c) => {
+            for pat in &c.patterns {
+                validate_pattern_vars(pat, scope, kinds)?;
+            }
+        }
+        Clause::Merge(c) => {
+            for pat in &c.patterns {
+                validate_pattern_vars(pat, scope, kinds)?;
+            }
+        }
+        Clause::Set(c) => {
+            for it in &c.items {
+                let var = set_target_var(&it.target)?;
+                if !scope.contains(&var) {
+                    return Err(verr(format!("undefined variable `{var}` in SET")));
+                }
+                if let Some(k) = kinds.get(&var)
+                    && matches!(
+                        k,
+                        VarKind::List | VarKind::Map | VarKind::Scalar | VarKind::Path
+                    )
+                {
+                    return Err(verr(format!("cannot set property on `{var}`")));
+                }
+                if contains_aggregate(&it.value) {
+                    return Err(verr("aggregation is not allowed in SET"));
+                }
+                check_vars(&it.value, scope, "SET")?;
+            }
+        }
+        Clause::Delete(c) => {
+            for e in &c.exprs {
+                if contains_aggregate(e) {
+                    return Err(verr("aggregation is not allowed in DELETE"));
+                }
+                check_vars(e, scope, "DELETE")?;
+            }
+        }
+        Clause::Remove(c) => {
+            for e in &c.items {
+                if contains_aggregate(e) {
+                    return Err(verr("aggregation is not allowed in REMOVE"));
+                }
+                check_vars(e, scope, "REMOVE")?;
+            }
+        }
+        Clause::Foreach(f) => {
+            if contains_aggregate(&f.list) {
+                return Err(verr("aggregation is not allowed in FOREACH"));
+            }
+            check_vars(&f.list, scope, "FOREACH")?;
+            if scope.contains(&f.var) {
+                return Err(verr(format!(
+                    "variable `{}` already declared",
+                    f.var
+                )));
+            }
+            let saved_scope = scope.clone();
+            let saved_kinds = kinds.clone();
+            scope.insert(f.var.clone());
+            kinds.insert(f.var.clone(), VarKind::Other);
+            for ic in &f.clauses {
+                validate_inner_clause(ic, scope, kinds)?;
+            }
+            // nested loop vars don't leak into the rest of this body
+            *scope = saved_scope;
+            *kinds = saved_kinds;
+        }
+        other => {
+            return Err(verr(format!(
+                "clause `{}` is not allowed inside FOREACH",
+                clause_kind_name(other)
+            )))
+        }
+    }
+    Ok(())
+}
+
+fn clause_kind_name(c: &Clause) -> &'static str {
+    match c {
+        Clause::Match(_) => "MATCH",
+        Clause::With(_) => "WITH",
+        Clause::Return(_) => "RETURN",
+        Clause::Unwind(_) => "UNWIND",
+        Clause::Create(_) => "CREATE",
+        Clause::Merge(_) => "MERGE",
+        Clause::Set(_) => "SET",
+        Clause::Delete(_) => "DELETE",
+        Clause::Remove(_) => "REMOVE",
+        Clause::Foreach(_) => "FOREACH",
+    }
+}
+
 /// Names a projection item binds downstream (alias or bare variable).
 fn proj_bind_names(p: &Projection) -> Vec<Option<String>> {
     p.items
@@ -767,7 +1028,16 @@ enum VarKind {
 /// Validates the query and returns the variable scope in effect *before*
 /// each clause (used to expand `*` projections).
 fn validate(query: &Query) -> Result<Vec<BTreeSet<String>>, ExecError> {
-    let mut scope: BTreeSet<String> = BTreeSet::new();
+    validate_scoped(query, &BTreeSet::new())
+}
+
+/// `validate` with an initial scope - used for correlated EXISTS subqueries
+/// where outer variables are visible inside.
+fn validate_scoped(
+    query: &Query,
+    init_scope: &BTreeSet<String>,
+) -> Result<Vec<BTreeSet<String>>, ExecError> {
+    let mut scope: BTreeSet<String> = init_scope.clone();
     let mut kinds: BTreeMap<String, VarKind> = BTreeMap::new();
     let mut pre_scopes: Vec<BTreeSet<String>> = Vec::with_capacity(query.clauses.len());
     for clause in &query.clauses {
@@ -825,6 +1095,34 @@ fn validate(query: &Query) -> Result<Vec<BTreeSet<String>>, ExecError> {
                         return Err(verr("aggregation is not allowed in DELETE"));
                     }
                     check_vars(e, &scope, "DELETE")?;
+                }
+            }
+            Clause::Remove(c) => {
+                for e in &c.items {
+                    if contains_aggregate(e) {
+                        return Err(verr("aggregation is not allowed in REMOVE"));
+                    }
+                    check_vars(e, &scope, "REMOVE")?;
+                }
+            }
+            Clause::Foreach(f) => {
+                if contains_aggregate(&f.list) {
+                    return Err(verr("aggregation is not allowed in FOREACH"));
+                }
+                check_vars(&f.list, &scope, "FOREACH")?;
+                if scope.contains(&f.var) {
+                    return Err(verr(format!(
+                        "variable `{}` already declared",
+                        f.var
+                    )));
+                }
+                // loop var and body-bound vars are visible only inside the body
+                let mut inner_scope = scope.clone();
+                let mut inner_kinds = kinds.clone();
+                inner_scope.insert(f.var.clone());
+                inner_kinds.insert(f.var.clone(), VarKind::Other);
+                for ic in &f.clauses {
+                    validate_inner_clause(ic, &mut inner_scope, &mut inner_kinds)?;
                 }
             }
             Clause::With(p) | Clause::Return(p) => {
@@ -2626,6 +2924,154 @@ fn exec_delete(
                         }
                     }
                     DeleteAction::Edge { id } => graph.mark_edge_deleted(id),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `REMOVE n.prop` deletes a property; `REMOVE n:Label` deletes labels.
+/// Items are guaranteed Prop/LabelTest by the parser.
+fn exec_remove(
+    items: &[Expr],
+    table: &[Binding],
+    graph: &mut Graph,
+    cfg: &ExecConfig,
+    st: &mut ExecState,
+) -> Result<(), ExecError> {
+    for b in table {
+        for item in items {
+            match &item.kind {
+                ExprKind::Prop { base, key } => {
+                    let v = {
+                        let mut ctx = st.ctx_for(graph, cfg);
+                        let r = eval(base, b, None, &mut ctx)?;
+                        st.sync(&ctx);
+                        r
+                    };
+                    let props = match v {
+                        Value::Node(id) => {
+                            if graph.is_node_deleted(id) {
+                                continue;
+                            }
+                            &mut graph
+                                .nodes
+                                .get_mut(id as usize)
+                                .ok_or_else(|| verr("unknown node"))?
+                                .props
+                        }
+                        Value::Edge(id) => {
+                            if graph.is_edge_deleted(id) {
+                                continue;
+                            }
+                            &mut graph
+                                .edges
+                                .get_mut(id as usize)
+                                .ok_or_else(|| verr("unknown edge"))?
+                                .props
+                        }
+                        Value::Null => continue, // REMOVE on null is a no-op
+                        other => {
+                            return Err(verr(format!(
+                                "cannot remove property on {}",
+                                eval::type_name(&other)
+                            )));
+                        }
+                    };
+                    props.remove(key);
+                }
+                ExprKind::LabelTest { expr, labels } => {
+                    let v = {
+                        let mut ctx = st.ctx_for(graph, cfg);
+                        let r = eval(expr, b, None, &mut ctx)?;
+                        st.sync(&ctx);
+                        r
+                    };
+                    match v {
+                        Value::Node(id) => {
+                            if graph.is_node_deleted(id) {
+                                continue;
+                            }
+                            let node = graph
+                                .nodes
+                                .get_mut(id as usize)
+                                .ok_or_else(|| verr("unknown node"))?;
+                            for l in labels {
+                                node.labels.remove(l);
+                            }
+                        }
+                        Value::Null => continue,
+                        other => {
+                            return Err(verr(format!(
+                                "cannot remove label on {}",
+                                eval::type_name(&other)
+                            )));
+                        }
+                    }
+                }
+                _ => unreachable!("parser rejects non-prop/label REMOVE items"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `FOREACH var IN list | updatingClause+`: for each row, evaluate the list
+/// and run the body once per element with `var` bound. Body clauses see the
+/// outer row plus `var`; bindings produced inside the body (e.g. by CREATE)
+/// are threaded through subsequent body clauses but discarded afterwards.
+fn exec_foreach(
+    f: &gainsay_parse::ForeachClause,
+    table: &[Binding],
+    graph: &mut Graph,
+    cfg: &ExecConfig,
+    st: &mut ExecState,
+) -> Result<(), ExecError> {
+    for b in table {
+        let list = {
+            let mut ctx = st.ctx_for(graph, cfg);
+            let r = eval(&f.list, b, None, &mut ctx)?;
+            st.sync(&ctx);
+            r
+        };
+        let items = match list {
+            Value::Null => continue, // FOREACH over null is a no-op
+            Value::List(xs) => xs,
+            other => {
+                return Err(verr(format!(
+                    "FOREACH requires a list, got {}",
+                    eval::type_name(&other)
+                )));
+            }
+        };
+        for item in items {
+            let mut itable: Vec<Binding> = vec![{
+                let mut row = b.clone();
+                row.insert(f.var.clone(), item);
+                row
+            }];
+            for ic in &f.clauses {
+                match ic {
+                    Clause::Create(c) => {
+                        itable = exec_create(&c.patterns, itable, graph, cfg, st)?;
+                    }
+                    Clause::Merge(c) => {
+                        itable = exec_merge(&c.patterns, itable, graph, cfg, st)?;
+                    }
+                    Clause::Set(c) => {
+                        exec_set(&c.items, &itable, graph, cfg, st)?;
+                    }
+                    Clause::Delete(c) => {
+                        exec_delete(&c.exprs, c.detach, &itable, graph, cfg, st)?;
+                    }
+                    Clause::Remove(c) => {
+                        exec_remove(&c.items, &itable, graph, cfg, st)?;
+                    }
+                    Clause::Foreach(nested) => {
+                        exec_foreach(nested, &itable, graph, cfg, st)?;
+                    }
+                    _ => unreachable!("validate_inner_clause rejects non-write clauses"),
                 }
             }
         }

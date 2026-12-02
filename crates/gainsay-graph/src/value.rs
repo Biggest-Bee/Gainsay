@@ -18,6 +18,16 @@ pub enum Value {
     Node(NodeId),
     Edge(EdgeId),
     Path(Vec<PathStep>),
+    Point(Point),
+}
+
+/// A spatial point. `wgs84` selects the coordinate reference system:
+/// cartesian (`x`, `y`) vs WGS84 (`x` = longitude, `y` = latitude).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+    pub wgs84: bool,
 }
 
 impl PartialEq for Value {
@@ -34,6 +44,7 @@ impl PartialEq for Value {
             (Value::Node(a), Value::Node(b)) => a == b,
             (Value::Edge(a), Value::Edge(b)) => a == b,
             (Value::Path(a), Value::Path(b)) => a == b,
+            (Value::Point(a), Value::Point(b)) => a == b,
             _ => false,
         }
     }
@@ -59,6 +70,7 @@ impl Ord for Value {
                 Value::Node(_) => 6,
                 Value::Edge(_) => 7,
                 Value::Path(_) => 8,
+                Value::Point(_) => 11,
             }
         }
         match rank(self).cmp(&rank(other)) {
@@ -91,6 +103,9 @@ impl Ord for Value {
                 (Value::Node(a), Value::Node(b)) => a.cmp(b),
                 (Value::Edge(a), Value::Edge(b)) => a.cmp(b),
                 (Value::Path(a), Value::Path(b)) => a.cmp(b),
+                (Value::Point(a), Value::Point(b)) => {
+                    a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y))
+                }
                 _ => Ordering::Equal,
             },
             ord => ord,

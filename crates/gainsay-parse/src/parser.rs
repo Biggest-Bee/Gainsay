@@ -279,7 +279,7 @@ impl Parser {
         let start = self.cur_span();
         // Write/admin clauses: recognized but unsupported.
         for kw in [
-            "REMOVE", "FOREACH", "CALL", "LOAD", "USING", "EXPLAIN", "PROFILE",
+            "CALL", "LOAD", "USING", "EXPLAIN", "PROFILE",
         ] {
             if self.at_kw(kw) {
                 self.bump();
@@ -306,6 +306,14 @@ impl Parser {
         if self.at_kw("DELETE") {
             self.bump();
             return self.parse_delete(start, false);
+        }
+        if self.at_kw("REMOVE") {
+            self.bump();
+            return self.parse_remove(start);
+        }
+        if self.at_kw("FOREACH") {
+            self.bump();
+            return self.parse_foreach(start);
         }
         if self.eat_kw("OPTIONAL") {
             self.expect_kw("MATCH")?;
@@ -682,6 +690,126 @@ impl Parser {
         }))
     }
 
+    /// `REMOVE item [, item]*`; items are `expr.prop` or `expr:Label`,
+    /// which the expression grammar already produces as Prop/LabelTest.
+    fn parse_remove(&mut self, start: Span) -> Result<Clause, ParseError> {
+        let mut items = vec![self.parse_expr(0)?];
+        while matches!(self.cur(), Tok::Comma) {
+            self.bump();
+            items.push(self.parse_expr(0)?);
+        }
+        // each item must be a property access or label test
+        for it in &items {
+            if !matches!(
+                it.kind,
+                ExprKind::Prop { .. } | ExprKind::LabelTest { .. }
+            ) {
+                return Err(ParseError::syntax(
+                    it.span,
+                    "REMOVE item",
+                    "expected `expr.prop` or `expr:Label`",
+                ));
+            }
+        }
+        let end = self.prev_span();
+        Ok(Clause::Remove(RemoveClause {
+            items,
+            span: Span::new(start.lo, end.hi),
+        }))
+    }
+
+    /// `EXISTS { clause+ }` - subquery clauses run until the closing brace.
+    /// The subquery may reference outer variables (correlation).
+    fn parse_exists_sub(&mut self, start: Span) -> Result<Expr, ParseError> {
+        self.expect_tok(&Tok::LBrace)?;
+        let mut clauses = Vec::new();
+        let mut unions = Vec::new();
+        loop {
+            self.skip_semis();
+            if matches!(self.cur(), Tok::RBrace) {
+                break;
+            }
+            if self.at_eof() {
+                return Err(self.expected("'}'"));
+            }
+            if self.at_kw("UNION") {
+                self.bump();
+                let all = self.eat_kw("ALL");
+                // union branch: parse clauses until RBrace or next UNION
+                let mut sub_clauses = Vec::new();
+                let sub_unions = Vec::new();
+                loop {
+                    self.skip_semis();
+                    if matches!(self.cur(), Tok::RBrace) || self.at_kw("UNION") {
+                        break;
+                    }
+                    if self.at_eof() {
+                        return Err(self.expected("'}'"));
+                    }
+                    sub_clauses.push(self.parse_clause()?);
+                }
+                unions.push(UnionPart {
+                    all,
+                    query: Box::new(Query {
+                        clauses: sub_clauses,
+                        unions: sub_unions,
+                        span: start,
+                    }),
+                });
+                continue;
+            }
+            clauses.push(self.parse_clause()?);
+        }
+        self.expect_tok(&Tok::RBrace)?;
+        let end = self.prev_span();
+        if clauses.is_empty() && unions.is_empty() {
+            return Err(ParseError::syntax(start, "EXISTS subquery", "empty"));
+        }
+        Ok(Expr::new(
+            ExprKind::ExistsSub {
+                query: Box::new(Query {
+                    clauses,
+                    unions,
+                    span: Span::new(start.lo, end.hi),
+                }),
+            },
+            Span::new(start.lo, end.hi),
+        ))
+    }
+
+    /// `FOREACH var IN expr | clause+` - body is restricted to updating
+    /// clauses (SET/REMOVE/CREATE/MERGE/DELETE/DETACH DELETE/FOREACH).
+    fn parse_foreach(&mut self, start: Span) -> Result<Clause, ParseError> {
+        let var = self.ident()?;
+        self.expect_kw("IN")?;
+        let list = self.parse_expr(0)?;
+        self.expect_tok(&Tok::Pipe)?;
+        let mut clauses = Vec::new();
+        loop {
+            let is_write = ["SET", "REMOVE", "CREATE", "MERGE", "DELETE", "DETACH", "FOREACH"]
+                .iter()
+                .any(|kw| self.at_kw(kw));
+            if !is_write {
+                break;
+            }
+            clauses.push(self.parse_clause()?);
+        }
+        if clauses.is_empty() {
+            return Err(ParseError::syntax(
+                self.cur_span(),
+                "FOREACH body",
+                "expected at least one updating clause (SET/REMOVE/CREATE/MERGE/DELETE)",
+            ));
+        }
+        let end = self.prev_span();
+        Ok(Clause::Foreach(ForeachClause {
+            var,
+            list,
+            clauses,
+            span: Span::new(start.lo, end.hi),
+        }))
+    }
+
     // ----- projections -----
 
     fn parse_projection(&mut self, kind: ClauseKind, start: Span) -> Result<Clause, ParseError> {
@@ -830,12 +958,6 @@ impl Parser {
         // shared middle operand of the most recent comparison.
         let mut chain_right: Option<Expr> = None;
         loop {
-            if matches!(self.cur(), Tok::Tilde) {
-                return Err(ParseError::unsupported(
-                    self.cur_span(),
-                    "regex operator =~",
-                ));
-            }
             if matches!(self.cur(), Tok::Dollar) {
                 return Err(ParseError::unsupported(self.cur_span(), "$ parameters"));
             }
@@ -900,7 +1022,7 @@ impl Parser {
                         StrPredOp::StartsWith | StrPredOp::EndsWith => {
                             self.expect_kw("WITH")?;
                         }
-                        StrPredOp::Contains => {}
+                        StrPredOp::Contains | StrPredOp::Regex => {}
                     }
                     InfixKind::StrPred(op, false)
                 }
@@ -986,6 +1108,7 @@ impl Parser {
     /// Returns (kind, left_bp, right_bp).
     fn infix(&self) -> Option<(InfixKind, u8, u8)> {
         match self.cur() {
+            Tok::Tilde => Some((InfixKind::StrPred(StrPredOp::Regex, false), 30, 31)),
             Tok::Eq => Some((InfixKind::Bin(BinOp::Eq), 30, 31)),
             Tok::Ne => Some((InfixKind::Bin(BinOp::Ne), 30, 31)),
             Tok::Lt => Some((InfixKind::Bin(BinOp::Lt), 30, 31)),
@@ -1087,7 +1210,31 @@ impl Parser {
                     }
                     "case" => return self.parse_case(span),
                     "exists" => {
-                        return Err(ParseError::unsupported(span, "exists()"));
+                        self.bump();
+                        if matches!(self.cur(), Tok::LBrace) {
+                            // EXISTS { subquery }
+                            return self.parse_exists_sub(span);
+                        }
+                        // deprecated exists(pattern) / exists(expr): parse the
+                        // parenthesized argument; a pattern predicate already
+                        // means "does this pattern match".
+                        if !matches!(self.cur(), Tok::LParen) {
+                            return Err(self.expected("'{' or '(' after exists"));
+                        }
+                        self.bump();
+                        let inner = self.parse_expr(0)?;
+                        self.expect_tok(&Tok::RParen)?;
+                        let end = self.prev_span();
+                        // exists(n.prop) is the deprecated property-existence
+                        // form: true iff the property is present (not null).
+                        let kind = match inner.kind {
+                            ExprKind::Prop { .. } => ExprKind::IsNull {
+                                expr: Box::new(Expr::new(inner.kind, inner.span)),
+                                negated: true,
+                            },
+                            k => k,
+                        };
+                        return Ok(Expr::new(kind, Span::new(span.lo, end.hi)));
                     }
                     _ => {
                         let is_quantifier = matches!(
@@ -1125,7 +1272,21 @@ impl Parser {
                                 | "duration"
                         ) && matches!(self.cur(), Tok::Str(_))
                         {
-                            return Err(ParseError::unsupported(span, "temporal literal"));
+                            // ident already bumped above
+                            let s = match self.bump() {
+                                Tok::Str(s) => s,
+                                _ => unreachable!(),
+                            };
+                            match gainsay_graph::parse_temporal_literal(&l, &s) {
+                                Ok(t) => ExprKind::Lit(Value::Temporal(t)),
+                                Err(msg) => {
+                                    return Err(ParseError::syntax(
+                                        span,
+                                        "temporal literal",
+                                        msg,
+                                    ))
+                                }
+                            }
                         } else {
                             ExprKind::Var(s)
                         }
@@ -1367,6 +1528,74 @@ impl Parser {
                         Span::new(expr.span.lo, end.hi),
                     );
                 }
+                Tok::LBrace => {
+                    // map projection: `expr { .* | item [, item]* }`
+                    // desugared to a call to a hidden builtin so no new
+                    // ExprKind variant is needed.
+                    self.bump();
+                    let base = expr.clone();
+                    let mut args = vec![base];
+                    // optional `.*` item (Dot then Star)
+                    if matches!(self.cur(), Tok::Dot) {
+                        self.bump();
+                        self.expect_tok(&Tok::Star)?;
+                        args.push(map_proj_item(true, None, Expr::new(
+                            ExprKind::Lit(Value::Bool(true)),
+                            self.prev_span(),
+                        )));
+                        if matches!(self.cur(), Tok::Comma) {
+                            self.bump();
+                        }
+                    }
+                    while !matches!(self.cur(), Tok::RBrace) {
+                        let mut item = self.parse_expr(0)?;
+                        // bare `name` inside a projection means `base.name`
+                        if let ExprKind::Var(v) = &item.kind {
+                            let key = v.clone();
+                            item = Expr::new(
+                                ExprKind::Prop {
+                                    base: Box::new(args[0].clone()),
+                                    key,
+                                },
+                                item.span,
+                            );
+                        }
+                        let alias = if self.eat_kw("AS") {
+                            Some(self.name()?)
+                        } else {
+                            None
+                        };
+                        // derive key: alias, else Prop key
+                        let key = alias.clone().or_else(|| match &item.kind {
+                            ExprKind::Prop { key, .. } => Some(key.clone()),
+                            _ => None,
+                        });
+                        let Some(key) = key else {
+                            return Err(ParseError::syntax(
+                                item.span,
+                                "map projection entry",
+                                "non-property entry requires AS alias",
+                            ));
+                        };
+                        args.push(map_proj_item(false, Some(key), item));
+                        if matches!(self.cur(), Tok::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect_tok(&Tok::RBrace)?;
+                    let end = self.prev_span();
+                    expr = Expr::new(
+                        ExprKind::Call {
+                            name: MAP_PROJ_FN.to_string(),
+                            distinct: false,
+                            args,
+                            star: false,
+                        },
+                        Span::new(expr.span.lo, end.hi),
+                    );
+                }
                 Tok::Colon => {
                     // label predicate: expr:Label[:Label2...]
                     self.bump();
@@ -1489,18 +1718,15 @@ impl Parser {
             "localtime",
             "localdatetime",
             "duration",
+            "timestamp",
+            "randomuuid",
+            "point",
+            "distance",
         ];
         if !FUNCS.contains(&lname.as_str()) {
             // Valid openCypher functions we haven't implemented stay
             // Unsupported (honest skip); anything else is UnknownFunction.
-            const KNOWN_UNSUPPORTED: &[&str] = &[
-                "timestamp",
-                "point",
-                "distance",
-                "randomuuid",
-                "char_length",
-                "character_length",
-            ];
+            const KNOWN_UNSUPPORTED: &[&str] = &["char_length", "character_length"];
             if KNOWN_UNSUPPORTED.contains(&lname.as_str()) {
                 return Err(ParseError::unsupported(
                     call_span,
@@ -1593,6 +1819,25 @@ impl Parser {
             Span::new(start.lo, end.hi),
         ))
     }
+}
+
+/// Build one map-projection item argument: a `{k: ..., e: ...}` map literal.
+/// `k` is Null for the `.*` star item, else the output key string.
+fn map_proj_item(star: bool, key: Option<String>, expr: Expr) -> Expr {
+    let span = expr.span;
+    let kv = if star {
+        Expr::new(ExprKind::Lit(Value::Null), span)
+    } else {
+        Expr::new(
+            ExprKind::Lit(Value::Str(key.unwrap_or_default())),
+            span,
+        )
+    };
+    let mut entries = vec![("k".to_string(), kv)];
+    if !star {
+        entries.push(("e".to_string(), expr));
+    }
+    Expr::new(ExprKind::Map(entries), span)
 }
 
 #[derive(Clone, Copy, PartialEq)]

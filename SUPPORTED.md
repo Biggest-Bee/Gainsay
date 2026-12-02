@@ -103,8 +103,10 @@ Aggregates (in `RETURN`/`WITH` only): `count` (incl. `count(*)`),
 
 ## Explicitly unsupported
 
-`CALL`/procedures, `LOAD CSV`, GQL, Gremlin, APOC, `EXISTS { ... }`
-subqueries, `WHERE EXISTS (pattern)`, `FOREACH`, `REMOVE`, `timestamp()`,
-`point()`, `distance()`, `randomUUID()`, `char_length`, `character_length`,
-temporal literals (`date'2020-01-01'` - use the function forms instead),
-regex `=~`, map projection `n { .* }`, `EXPLAIN`/`PROFILE`.
+`CALL`/procedures (including `CALL { ... }` unit subqueries), `LOAD CSV`,
+GQL, Gremlin, APOC, `char_length`, `character_length`, `EXPLAIN`/`PROFILE`.
+
+`EXISTS { ... }` subqueries support read-only clauses (MATCH, UNWIND,
+WITH, RETURN, UNION); write clauses inside are rejected. `distance()` uses
+a spherical haversine for WGS84 points (Neo4j uses a more precise geodesic,
+so metre-level results may differ slightly).
