@@ -278,9 +278,7 @@ impl Parser {
     fn parse_clause(&mut self) -> Result<Clause, ParseError> {
         let start = self.cur_span();
         // Write/admin clauses: recognized but unsupported.
-        for kw in [
-            "CALL", "LOAD", "USING", "EXPLAIN", "PROFILE",
-        ] {
+        for kw in ["CALL", "LOAD", "USING", "EXPLAIN", "PROFILE"] {
             if self.at_kw(kw) {
                 self.bump();
                 return Err(ParseError::unsupported(start, format!("{kw} clause")));
@@ -700,10 +698,7 @@ impl Parser {
         }
         // each item must be a property access or label test
         for it in &items {
-            if !matches!(
-                it.kind,
-                ExprKind::Prop { .. } | ExprKind::LabelTest { .. }
-            ) {
+            if !matches!(it.kind, ExprKind::Prop { .. } | ExprKind::LabelTest { .. }) {
                 return Err(ParseError::syntax(
                     it.span,
                     "REMOVE item",
@@ -786,9 +781,11 @@ impl Parser {
         self.expect_tok(&Tok::Pipe)?;
         let mut clauses = Vec::new();
         loop {
-            let is_write = ["SET", "REMOVE", "CREATE", "MERGE", "DELETE", "DETACH", "FOREACH"]
-                .iter()
-                .any(|kw| self.at_kw(kw));
+            let is_write = [
+                "SET", "REMOVE", "CREATE", "MERGE", "DELETE", "DETACH", "FOREACH",
+            ]
+            .iter()
+            .any(|kw| self.at_kw(kw));
             if !is_write {
                 break;
             }
@@ -1280,11 +1277,7 @@ impl Parser {
                             match gainsay_graph::parse_temporal_literal(&l, &s) {
                                 Ok(t) => ExprKind::Lit(Value::Temporal(t)),
                                 Err(msg) => {
-                                    return Err(ParseError::syntax(
-                                        span,
-                                        "temporal literal",
-                                        msg,
-                                    ))
+                                    return Err(ParseError::syntax(span, "temporal literal", msg));
                                 }
                             }
                         } else {
@@ -1539,10 +1532,11 @@ impl Parser {
                     if matches!(self.cur(), Tok::Dot) {
                         self.bump();
                         self.expect_tok(&Tok::Star)?;
-                        args.push(map_proj_item(true, None, Expr::new(
-                            ExprKind::Lit(Value::Bool(true)),
-                            self.prev_span(),
-                        )));
+                        args.push(map_proj_item(
+                            true,
+                            None,
+                            Expr::new(ExprKind::Lit(Value::Bool(true)), self.prev_span()),
+                        ));
                         if matches!(self.cur(), Tok::Comma) {
                             self.bump();
                         }
@@ -1828,10 +1822,7 @@ fn map_proj_item(star: bool, key: Option<String>, expr: Expr) -> Expr {
     let kv = if star {
         Expr::new(ExprKind::Lit(Value::Null), span)
     } else {
-        Expr::new(
-            ExprKind::Lit(Value::Str(key.unwrap_or_default())),
-            span,
-        )
+        Expr::new(ExprKind::Lit(Value::Str(key.unwrap_or_default())), span)
     };
     let mut entries = vec![("k".to_string(), kv)];
     if !star {

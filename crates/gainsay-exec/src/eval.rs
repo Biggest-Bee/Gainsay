@@ -850,11 +850,12 @@ pub fn eval(
             Ok(Value::List(out))
         }
         ExprKind::ExistsSub { query } => {
-            let hit = crate::exec::exists_subquery(query, env, ctx.graph, ctx.cfg)
-                .map_err(|e| match e {
+            let hit = crate::exec::exists_subquery(query, env, ctx.graph, ctx.cfg).map_err(
+                |e| match e {
                     crate::ExecError::Eval(ev) => ev,
                     other => EvalError::Other(other.to_string()),
-                })?;
+                },
+            )?;
             Ok(Value::Bool(hit))
         }
         ExprKind::Quantifier {
@@ -1315,9 +1316,8 @@ fn str_pred(op: StrPredOp, s: &Value, p: &Value, negated: bool) -> Result<Value,
         Regex => {
             // Neo4j =~ is a full-string match (Java String.matches semantics)
             let anchored = format!("^(?:{})$", p);
-            let re = regex::Regex::new(&anchored).map_err(|e| {
-                EvalError::Type(format!("invalid regular expression: {e}"))
-            })?;
+            let re = regex::Regex::new(&anchored)
+                .map_err(|e| EvalError::Type(format!("invalid regular expression: {e}")))?;
             re.is_match(s)
         }
     };
@@ -1652,8 +1652,22 @@ fn call_scalar(
             b[8] = (b[8] & 0x3f) | 0x80;
             Ok(Value::Str(format!(
                 "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+                b[8],
+                b[9],
+                b[10],
+                b[11],
+                b[12],
+                b[13],
+                b[14],
+                b[15]
             )))
         }
         "point" => {
@@ -2304,7 +2318,7 @@ fn eval_map_projection(
             return Err(EvalError::Type(format!(
                 "map projection requires a node, relationship or map, got {}",
                 type_name(other)
-            )))
+            )));
         }
     };
     let mut out = BTreeMap::new();
@@ -2332,8 +2346,7 @@ fn eval_map_projection(
                 }
             }
             Some(Value::Str(key)) => {
-                let e = ev
-                    .ok_or_else(|| EvalError::Other("bad map projection item".into()))?;
+                let e = ev.ok_or_else(|| EvalError::Other("bad map projection item".into()))?;
                 let val = eval(e, env, group, ctx)?;
                 if !val.is_null() {
                     out.insert(key.clone(), val);

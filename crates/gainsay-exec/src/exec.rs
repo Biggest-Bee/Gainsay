@@ -57,7 +57,12 @@ fn has_write_clauses(query: &Query) -> bool {
     query.clauses.iter().any(|c| {
         matches!(
             c,
-            Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) | Clause::Remove(_) | Clause::Foreach(_)
+            Clause::Create(_)
+                | Clause::Merge(_)
+                | Clause::Set(_)
+                | Clause::Delete(_)
+                | Clause::Remove(_)
+                | Clause::Foreach(_)
         )
     }) || query.unions.iter().any(|u| has_write_clauses(&u.query))
 }
@@ -130,7 +135,12 @@ fn run_clauses(
                 });
             }
             // Write clauses are routed through execute_mut; unreachable here.
-            Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) | Clause::Remove(_) | Clause::Foreach(_) => {
+            Clause::Create(_)
+            | Clause::Merge(_)
+            | Clause::Set(_)
+            | Clause::Delete(_)
+            | Clause::Remove(_)
+            | Clause::Foreach(_) => {
                 return Err(ExecError::Unsupported("write clause in read path".into()));
             }
         }
@@ -241,7 +251,14 @@ fn run_clauses_mut(
     // A query ending in a write clause yields a unit (empty) result.
     let ends_in_write = matches!(
         query.clauses.last(),
-        Some(Clause::Create(_) | Clause::Merge(_) | Clause::Set(_) | Clause::Delete(_) | Clause::Remove(_) | Clause::Foreach(_))
+        Some(
+            Clause::Create(_)
+                | Clause::Merge(_)
+                | Clause::Set(_)
+                | Clause::Delete(_)
+                | Clause::Remove(_)
+                | Clause::Foreach(_)
+        )
     );
     if require_projection && !ends_in_write {
         return Err(ExecError::NoProjection);
@@ -275,8 +292,7 @@ pub(crate) fn exists_subquery(
             Clause::Match(m) => table = exec_match(m, table, &mut ctx)?,
             Clause::Unwind(u) => table = exec_unwind(u, table, &mut ctx)?,
             Clause::With(p) => {
-                let (bindings, _, _, _) =
-                    run_projection(table, p, &pre_scopes[i], &mut ctx)?;
+                let (bindings, _, _, _) = run_projection(table, p, &pre_scopes[i], &mut ctx)?;
                 table = bindings;
             }
             Clause::Return(p) => {
@@ -958,10 +974,7 @@ fn validate_inner_clause(
             }
             check_vars(&f.list, scope, "FOREACH")?;
             if scope.contains(&f.var) {
-                return Err(verr(format!(
-                    "variable `{}` already declared",
-                    f.var
-                )));
+                return Err(verr(format!("variable `{}` already declared", f.var)));
             }
             let saved_scope = scope.clone();
             let saved_kinds = kinds.clone();
@@ -978,7 +991,7 @@ fn validate_inner_clause(
             return Err(verr(format!(
                 "clause `{}` is not allowed inside FOREACH",
                 clause_kind_name(other)
-            )))
+            )));
         }
     }
     Ok(())
@@ -1111,10 +1124,7 @@ fn validate_scoped(
                 }
                 check_vars(&f.list, &scope, "FOREACH")?;
                 if scope.contains(&f.var) {
-                    return Err(verr(format!(
-                        "variable `{}` already declared",
-                        f.var
-                    )));
+                    return Err(verr(format!("variable `{}` already declared", f.var)));
                 }
                 // loop var and body-bound vars are visible only inside the body
                 let mut inner_scope = scope.clone();

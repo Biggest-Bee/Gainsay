@@ -671,9 +671,7 @@ pub fn parse_temporal_literal(kind: &str, s: &str) -> Result<Temporal, String> {
             let rest = rest
                 .strip_prefix('T')
                 .or_else(|| rest.strip_prefix(' '))
-                .ok_or_else(|| {
-                    "datetime literal requires 'T' (or space) separator".to_string()
-                })?;
+                .ok_or_else(|| "datetime literal requires 'T' (or space) separator".to_string())?;
             let (h, mi, sec, nano, off, rest2) = parse_time_body(rest)?;
             if !rest2.is_empty() {
                 return Err(format!("trailing characters in {kind} literal '{rest2}'"));
@@ -743,9 +741,7 @@ fn parse_time_body(s: &str) -> Result<(u32, u32, u32, u32, Option<i32>, &str), S
         if e > b.len() {
             return Err("truncated seconds".into());
         }
-        sec = s[i + 1..e]
-            .parse()
-            .map_err(|_| "bad second".to_string())?;
+        sec = s[i + 1..e].parse().map_err(|_| "bad second".to_string())?;
         i = e;
         if sec > 60 {
             return Err("second out of range".into());
@@ -778,7 +774,9 @@ fn parse_time_body(s: &str) -> Result<(u32, u32, u32, u32, Option<i32>, &str), S
         if j + 2 > b.len() {
             return Err("truncated offset".into());
         }
-        let oh: i64 = s[j..j + 2].parse().map_err(|_| "bad offset hour".to_string())?;
+        let oh: i64 = s[j..j + 2]
+            .parse()
+            .map_err(|_| "bad offset hour".to_string())?;
         j += 2;
         let mut om = 0i64;
         if j < b.len() && b[j] == b':' {
@@ -854,9 +852,7 @@ fn parse_duration_literal(s: &str) -> Result<Temporal, String> {
                 i += 1;
             }
             if i == start {
-                return Err(format!(
-                    "expected number in duration time part at '{tp}'"
-                ));
+                return Err(format!("expected number in duration time part at '{tp}'"));
             }
             let num_str = &tp[start..i];
             if i >= tb.len() {

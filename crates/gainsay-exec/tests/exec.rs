@@ -297,7 +297,11 @@ fn temporal_literals() {
         other => panic!("bad datetime: {other:?}"),
     }
     match &r.rows[0][5] {
-        Value::Temporal(Temporal::Duration { months, days, nanos }) => {
+        Value::Temporal(Temporal::Duration {
+            months,
+            days,
+            nanos,
+        }) => {
             assert_eq!(*months, 14);
             assert_eq!(*days, 3);
             assert_eq!(*nanos, 14_706_500_000_000);
@@ -353,12 +357,19 @@ fn map_projection() {
     let g = graph("CREATE (a:N {x:1, y:2})-[:R {w:5}]->(b:N {z:9})");
     let r = run("MATCH (n:N) RETURN n {.*} ORDER BY n.z", &g);
     // find the b node row (has z)
-    let m = r.rows.iter().find_map(|row| match &row[0] {
-        Value::Map(m) => Some(m.clone()),
-        _ => None,
-    }).expect("map row");
+    let m = r
+        .rows
+        .iter()
+        .find_map(|row| match &row[0] {
+            Value::Map(m) => Some(m.clone()),
+            _ => None,
+        })
+        .expect("map row");
     // both projections return maps; check one has z
-    let has_z = r.rows.iter().any(|row| matches!(&row[0], Value::Map(m) if m.contains_key("z")));
+    let has_z = r
+        .rows
+        .iter()
+        .any(|row| matches!(&row[0], Value::Map(m) if m.contains_key("z")));
     assert!(has_z);
     let _ = m;
     // selected + alias + computed
@@ -395,10 +406,9 @@ fn map_projection() {
 #[test]
 fn foreach_clause() {
     let g = graph("CREATE (a:N {tags:['x','y','z']})");
-    let ast = parse(
-        "MATCH (a:N) FOREACH t IN a.tags | SET a.seen = coalesce(a.seen, []) + t RETURN a",
-    )
-    .unwrap();
+    let ast =
+        parse("MATCH (a:N) FOREACH t IN a.tags | SET a.seen = coalesce(a.seen, []) + t RETURN a")
+            .unwrap();
     let mut g2 = g.clone();
     gainsay_exec::exec_script(&ast, &mut g2, &ExecConfig::default()).unwrap();
     let n = &g2.nodes[0];
@@ -407,10 +417,8 @@ fn foreach_clause() {
         other => panic!("bad seen: {other:?}"),
     }
     // CREATE inside FOREACH
-    let ast2 = parse(
-        "MATCH (a:N) FOREACH t IN a.tags | CREATE (b:T {v:t}) RETURN count(b)",
-    )
-    .unwrap();
+    let ast2 =
+        parse("MATCH (a:N) FOREACH t IN a.tags | CREATE (b:T {v:t}) RETURN count(b)").unwrap();
     // CREATE-bound var can't escape FOREACH; count(b) outside should fail validation
     assert!(gainsay_exec::exec_script(&ast2, &mut g2.clone(), &ExecConfig::default()).is_err());
     // valid: create then return count via separate match
@@ -423,7 +431,10 @@ fn foreach_clause() {
     // exec_query is read-path; write clauses error. use exec_script
     let _ = rs;
     gainsay_exec::exec_script(&ast3, &mut g3, &ExecConfig::default()).unwrap();
-    assert_eq!(g3.nodes.iter().filter(|n| n.labels.contains("T")).count(), 3);
+    assert_eq!(
+        g3.nodes.iter().filter(|n| n.labels.contains("T")).count(),
+        3
+    );
 }
 
 #[test]
@@ -441,14 +452,19 @@ fn exists_subquery() {
     let r3 = run("RETURN EXISTS { MATCH (n:N {x:99}) }", &g);
     assert_eq!(r3.rows[0][0], Value::Bool(false));
     // unbound var inside subquery must error
-    assert!(run_err(
-        "MATCH (n) WHERE EXISTS { MATCH (z:Nope) WHERE z.q = missing_var } RETURN n",
-        &g,
-    )
-    .len()
-        > 0);
+    assert!(
+        run_err(
+            "MATCH (n) WHERE EXISTS { MATCH (z:Nope) WHERE z.q = missing_var } RETURN n",
+            &g,
+        )
+        .len()
+            > 0
+    );
     // EXISTS as a bare expression
-    let r4 = run("MATCH (n:N) RETURN n.x, EXISTS { MATCH (n)-[:R]->() } AS has", &g);
+    let r4 = run(
+        "MATCH (n:N) RETURN n.x, EXISTS { MATCH (n)-[:R]->() } AS has",
+        &g,
+    );
     assert_eq!(r4.rows.len(), 2);
 }
 
@@ -456,10 +472,7 @@ fn exists_subquery() {
 fn point_distance() {
     let g = graph("CREATE (n:N)");
     // cartesian distance: 3-4-5 triangle
-    let r = run(
-        "RETURN distance(point({x:0, y:0}), point({x:3, y:4}))",
-        &g,
-    );
+    let r = run("RETURN distance(point({x:0, y:0}), point({x:3, y:4}))", &g);
     match &r.rows[0][0] {
         Value::Float(f) => assert!((f - 5.0).abs() < 1e-9),
         other => panic!("expected float, got {other:?}"),
@@ -474,12 +487,14 @@ fn point_distance() {
         other => panic!("expected float, got {other:?}"),
     }
     // mixed CRS errors
-    assert!(run_err(
-        "RETURN distance(point({x:0,y:0}), point({latitude:0,longitude:0}))",
-        &g,
-    )
-    .len()
-        > 0);
+    assert!(
+        run_err(
+            "RETURN distance(point({x:0,y:0}), point({latitude:0,longitude:0}))",
+            &g,
+        )
+        .len()
+            > 0
+    );
     // point equality
     let r3 = run("RETURN point({x:1,y:2}) = point({x:1,y:2})", &g);
     assert_eq!(r3.rows[0][0], Value::Bool(true));
@@ -487,9 +502,8 @@ fn point_distance() {
 
 #[test]
 fn bughunt_new_features() {
-    let g = graph(
-        "CREATE (a:N {x:1, tags:['p','q']})-[:R {w:2}]->(b:M {y:2}), (c:N {x:3})-[:R]->(b)",
-    );
+    let g =
+        graph("CREATE (a:N {x:1, tags:['p','q']})-[:R {w:2}]->(b:M {y:2}), (c:N {x:3})-[:R]->(b)");
     // EXISTS with UNION inside
     let r = run(
         "MATCH (n) WHERE EXISTS { MATCH (n)-[:R]->() RETURN 1 UNION ALL MATCH (n:N {x:99}) RETURN 1 } RETURN n.x ORDER BY n.x",
@@ -539,17 +553,30 @@ fn bughunt_new_features() {
     .unwrap();
     let mut g2 = g.clone();
     gainsay_exec::exec_script(&ast2, &mut g2, &ExecConfig::default()).unwrap();
-    match g2.nodes.iter().find(|n| n.props.get("x") == Some(&Value::Int(1))).unwrap().props.get("c") {
+    match g2
+        .nodes
+        .iter()
+        .find(|n| n.props.get("x") == Some(&Value::Int(1)))
+        .unwrap()
+        .props
+        .get("c")
+    {
         Some(Value::Int(4)) => {}
         other => panic!("bad nested foreach count: {other:?}"),
     }
     // temporal literal round trips
     let r7 = run("RETURN date'2020-02-29' = date'2020-02-29'", &g);
     assert_eq!(r7.rows[0][0], Value::Bool(true));
-    let r8 = run("RETURN datetime'2020-01-01T12:00:00+02:00' > datetime'2020-01-01T09:00:00Z'", &g);
+    let r8 = run(
+        "RETURN datetime'2020-01-01T12:00:00+02:00' > datetime'2020-01-01T09:00:00Z'",
+        &g,
+    );
     assert_eq!(r8.rows[0][0], Value::Bool(true));
     // duration literal arithmetic
-    let r9 = run("RETURN duration'P1D' + duration'PT12H' = duration'P1DT12H'", &g);
+    let r9 = run(
+        "RETURN duration'P1D' + duration'PT12H' = duration'P1DT12H'",
+        &g,
+    );
     assert_eq!(r9.rows[0][0], Value::Bool(true));
     // timestamp/randomUUID types
     let r10 = run("RETURN timestamp() > 1700000000000, size(randomUUID())", &g);
@@ -570,10 +597,7 @@ fn bughunt_new_features() {
 fn bughunt_edge_cases_2() {
     let g = graph("CREATE (a:N {x:1})-[:R]->(b:M {y:2})");
     // FOREACH variable shadowing an outer variable
-    run_err(
-        "MATCH (n:N) FOREACH n IN [1,2] | SET n.x = 9 RETURN n",
-        &g,
-    );
+    run_err("MATCH (n:N) FOREACH n IN [1,2] | SET n.x = 9 RETURN n", &g);
     // edge map projection
     let r2 = run("MATCH ()-[r:R]->() RETURN r {.*}", &g);
     match &r2.rows[0][0] {
@@ -602,12 +626,14 @@ fn bughunt_edge_cases_2() {
     let r6 = run("RETURN duration'P1Y2M3DT4H5M6.7S'", &g);
     let _ = r6;
     // negative: exists with write clause rejected
-    assert!(run_err(
-        "MATCH (n) WHERE EXISTS { MATCH (m) CREATE (x:Z) } RETURN n",
-        &g,
-    )
-    .len()
-        > 0);
+    assert!(
+        run_err(
+            "MATCH (n) WHERE EXISTS { MATCH (m) CREATE (x:Z) } RETURN n",
+            &g,
+        )
+        .len()
+            > 0
+    );
 }
 
 #[test]
@@ -643,17 +669,26 @@ fn bughunt_edge_cases_3() {
         other => panic!("bad: {other:?}"),
     }
     // regex with NOT on a string prop
-    let r6 = run("MATCH (n:N) WHERE NOT n.x =~ '1' OR n.x = 3 RETURN n.x ORDER BY n.x", &g);
+    let r6 = run(
+        "MATCH (n:N) WHERE NOT n.x =~ '1' OR n.x = 3 RETURN n.x ORDER BY n.x",
+        &g,
+    );
     assert_eq!(r6.rows.len(), 1);
     assert_eq!(r6.rows[0][0], Value::Int(3));
     // point() prop round-trip through SET
-    let ast = parse("MATCH (n:N {x:1}) SET n.p = point({x:1.5, y:-2.5}) RETURN n.p = point({x:1.5, y:-2.5})").unwrap();
+    let ast = parse(
+        "MATCH (n:N {x:1}) SET n.p = point({x:1.5, y:-2.5}) RETURN n.p = point({x:1.5, y:-2.5})",
+    )
+    .unwrap();
     let rs = gainsay_exec::exec_query(&ast, &g, &ExecConfig::default()).unwrap();
     assert_eq!(rs.rows[0][0], Value::Bool(true));
     // time literal without UTC offset is a parse error (matches Neo4j)
     assert!(parse("RETURN time'10:00:00'").is_err());
     // cross-kind temporal comparison doesn't panic
-    let r7 = run("RETURN date'2020-01-01' < localdatetime'2020-01-02T00:00:00'", &g);
+    let r7 = run(
+        "RETURN date'2020-01-01' < localdatetime'2020-01-02T00:00:00'",
+        &g,
+    );
     let _ = r7;
     // char_length still unsupported
     assert!(parse("RETURN char_length('abc')").is_err());
