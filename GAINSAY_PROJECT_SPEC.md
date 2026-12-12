@@ -23,7 +23,6 @@ This document is written to be handed to an AI coding agent (and read by a human
 - Every "not equivalent" verdict comes with a concrete, replayable witness graph.
 - "Equivalent" is never claimed. Only "no difference found in N graphs".
 
-**Positioning caveat.** I could not confirm nothing similar exists (private or unpublished work won't show in search). Before announcing, search GitHub for `cypher differential testing`, `cypher equivalence`, `text2cypher validation`.
 
 ## 2. Goals and non-goals
 
