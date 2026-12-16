@@ -11,9 +11,8 @@ publish = false
 default = []
 engines = []
 
-[dependencies]
-gainsay-graph.workspace = true
-gainsay-parse.workspace = true
+# Dependencies are added with the Bolt adapter (spec M8): gainsay-graph for
+# value conversion and gainsay-parse for query serialization.
 
 [lints]
 workspace = true

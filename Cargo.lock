@@ -83,16 +83,11 @@ version = "0.2.1"
 dependencies = [
  "gainsay-exec",
  "gainsay-graph",
- "serde",
 ]
 
 [[package]]
 name = "gainsay-engines"
 version = "0.2.1"
-dependencies = [
- "gainsay-graph",
- "gainsay-parse",
-]
 
 [[package]]
 name = "gainsay-exec"
